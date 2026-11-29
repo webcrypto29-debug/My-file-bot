@@ -360,7 +360,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                         f"━━━━━━━━━━━━━━━━━━\n\n"
                         f"1️⃣ ऊपर दिए गए QR या UPI ID पर <b>₹{price}</b> payment करें।\n"
-                        f"2️⃣ Payment करने के बाद नीचे <b>I Have Paid</b> दबाएँ और अपनी <b>TXN ID</b> भेजें।\n"
+                        f"2️⃣ Payment करने के बाद नीचे <b>I Have Paid</b> दबाएँ और अपनी <b>TXN ID / Screenshot</b> भेजें।\n"
                         f"3️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।"
                     )
                     kb = InlineKeyboardMarkup([
@@ -539,35 +539,47 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=uid, text="⚠️ Access not found.")
         return
 
-    # User clicks "I Have Paid" -> fast response & prompts user to enter TXN ID
+    # User clicks "I Have Paid" -> immediately sets state and sends clear TXN ID / screenshot prompt
     if data.startswith("pay_manual_req:"):
         order_id = data.split(":", 1)[1].strip()
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
-        if not order or int(order.get("user_id", 0)) != int(uid):
-            await context.bot.send_message(chat_id=uid, text="❌ Order not found या expire हो गया है। कृपया link दोबारा खोलें।")
+
+        if not order:
+            latest_session = await asyncio.to_thread(sessions_col.find_one, {"_id": uid})
+            if latest_session and latest_session.get("id"):
+                title, price = await asyncio.to_thread(
+                    get_item_title_and_price, latest_session["id"], latest_session["type"]
+                )
+                if price is not None:
+                    order = {
+                        "_id": order_id,
+                        "user_id": uid,
+                        "user_tag": format_user_tag(query.from_user),
+                        "item_id": latest_session["id"],
+                        "item_type": latest_session["type"],
+                        "amount": price,
+                        "mode": "manual",
+                        "status": "pending",
+                        "created_at": time.time()
+                    }
+                    await asyncio.to_thread(pending_payments_col.insert_one, order)
+
+        if not order:
+            await context.bot.send_message(
+                chat_id=uid,
+                text="❌ Order नहीं मिला। कृपया file link से /start दोबारा करें।"
+            )
             return
 
         user_txn_states[uid] = order_id
         safe_order = html.escape(order_id)
         prompt_text = (
-            f"✍️ <b>Submit Your TXN ID</b>\n\n"
+            f"✍️ <b>Payment Proof भेजें</b>\n\n"
             f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
             f"💰 <b>Amount:</b> ₹{order['amount']}\n\n"
-            f"कृपया payment की <b>TXN ID (Transaction ID / UTR)</b> यहाँ type करके भेजें ताकि admin verify कर सके।"
+            f"कृपया अपनी <b>TXN ID / UTR नंबर</b> यहाँ लिखकर भेजें या <b>Payment Screenshot</b> भेजें।"
         )
-        edited = False
-        if query.message:
-            try:
-                if query.message.photo:
-                    await query.message.edit_caption(caption=prompt_text, reply_markup=None, parse_mode="HTML")
-                else:
-                    await query.message.edit_text(text=prompt_text, reply_markup=None, parse_mode="HTML")
-                edited = True
-            except Exception as e:
-                print(f"Edit prompt error: {e}")
-
-        if not edited:
-            await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
+        await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
         return
 
     if data.startswith("pay_gw_check:"):
@@ -608,7 +620,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await query.edit_message_text(done_text, parse_mode="HTML")
         except Exception:
-            await context.bot.send_message(chat_id=ADMIN_ID, text=done_text, parse_mode="HTML")
+            try:
+                await query.edit_message_caption(caption=done_text, parse_mode="HTML")
+            except Exception:
+                await context.bot.send_message(chat_id=ADMIN_ID, text=done_text, parse_mode="HTML")
 
         await context.bot.send_message(
             chat_id=order["user_id"],
@@ -632,10 +647,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await query.edit_message_text(rej_text, parse_mode="HTML")
         except Exception:
-            await context.bot.send_message(chat_id=ADMIN_ID, text=rej_text, parse_mode="HTML")
+            try:
+                await query.edit_message_caption(caption=rej_text, parse_mode="HTML")
+            except Exception:
+                await context.bot.send_message(chat_id=ADMIN_ID, text=rej_text, parse_mode="HTML")
         return
 
-# ----------------- MESSAGE HANDLER (TXN ID & ADMIN) -----------------
+# ----------------- MESSAGE HANDLER (TXN ID / SCREENSHOT & ADMIN) -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.from_user:
@@ -644,9 +662,11 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = user.id
 
     if uid in user_txn_states:
-        txn_id = (msg.text or msg.caption or "").strip()
-        if not txn_id:
-            await msg.reply_text("⚠️ कृपया अपनी valid <b>TXN ID / UTR</b> text में लिखकर भेजें।", parse_mode="HTML")
+        proof_text = (msg.text or msg.caption or "").strip()
+        has_photo = bool(msg.photo)
+
+        if not proof_text and not has_photo:
+            await msg.reply_text("⚠️ कृपया अपनी <b>TXN ID / UTR</b> लिखें या <b>Payment Screenshot</b> भेजें।", parse_mode="HTML")
             return
 
         order_id = user_txn_states.pop(uid)
@@ -656,11 +676,20 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Order expired या नहीं मिला।")
             return
 
+        txn_display = proof_text if proof_text else "Screenshot Attached"
         user_tag = order.get("user_tag") or format_user_tag(user)
+
         await asyncio.to_thread(
             pending_payments_col.update_one,
             {"_id": order_id},
-            {"$set": {"txn_id": txn_id, "user_tag": user_tag, "status": "txn_submitted", "submitted_at": time.time()}}
+            {
+                "$set": {
+                    "txn_id": txn_display,
+                    "user_tag": user_tag,
+                    "status": "txn_submitted",
+                    "submitted_at": time.time()
+                }
+            }
         )
 
         title, _ = await asyncio.to_thread(get_item_title_and_price, order["item_id"], order["item_type"])
@@ -678,22 +707,31 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🎬 <b>Item:</b> {html.escape(title)}\n"
             f"💰 <b>Amount:</b> ₹{order['amount']}\n"
             f"🆔 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
-            f"🔢 <b>TXN ID:</b> <code>{html.escape(txn_id)}</code>"
+            f"🔢 <b>TXN ID / Proof:</b> <code>{html.escape(txn_display)}</code>"
         )
 
         try:
-            await context.bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                reply_markup=admin_kb,
-                parse_mode="HTML"
-            )
+            if has_photo:
+                await context.bot.send_photo(
+                    chat_id=ADMIN_ID,
+                    photo=msg.photo[-1].file_id,
+                    caption=admin_text,
+                    reply_markup=admin_kb,
+                    parse_mode="HTML"
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=admin_text,
+                    reply_markup=admin_kb,
+                    parse_mode="HTML"
+                )
         except Exception as e:
             print(f"Failed to send payment request to admin: {e}")
 
         await msg.reply_text(
-            f"⏳ <b>TXN ID Submitted!</b>\n\n"
-            f"TXN ID: <code>{html.escape(txn_id)}</code>\n"
+            f"⏳ <b>Payment Proof Submitted!</b>\n\n"
+            f"Details: <code>{html.escape(txn_display)}</code>\n"
             f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
             parse_mode="HTML"
         )
