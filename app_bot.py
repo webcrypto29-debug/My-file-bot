@@ -183,7 +183,7 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, mode: str = "m
     )
 
 async def verify_gateway_payment(order_id: str) -> bool:
-    doc = pending_payments_col.find_one({"_id": order_id})
+    doc = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
     return bool(doc and doc.get("status") == "paid")
 
 # ----------------- UTILITIES & CLEANUP -----------------
@@ -323,7 +323,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await send_requested_item_direct(context, user_id, session_info)
                     return
 
-                title, price = get_item_title_and_price(base_id, item_type)
+                title, price = await asyncio.to_thread(get_item_title_and_price, base_id, item_type)
                 if price is None:
                     await send_response("⚠️ <b>Price Not Set Yet!</b> Admin ने अभी इस item का price set नहीं किया है।")
                     return
@@ -483,13 +483,13 @@ async def send_requested_item_direct(context, user_id, session):
 async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    purchases = list(paid_access_col.find({"user_id": uid}))
+    purchases = await asyncio.to_thread(lambda: list(paid_access_col.find({"user_id": uid})))
     valid_items = []
     for p in purchases:
         iid = p.get("item_id")
-        itype, _ = item_exists(iid)
+        itype, _ = await asyncio.to_thread(item_exists, iid)
         if itype:
-            title, _ = get_item_title_and_price(iid, itype)
+            title, _ = await asyncio.to_thread(get_item_title_and_price, iid, itype)
             valid_items.append((iid, itype, title))
 
     if not valid_items:
@@ -511,7 +511,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        await query.answer()
+        await query.answer(cache_time=0)
     except Exception:
         pass
 
@@ -532,16 +532,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split(":", 2)
         if len(parts) == 3:
             _, itype, iid = parts
-            if has_paid_access(uid, iid):
+            already_paid = await asyncio.to_thread(has_paid_access, uid, iid)
+            if already_paid:
                 await send_requested_item_direct(context, uid, {"id": iid, "type": itype})
             else:
                 await context.bot.send_message(chat_id=uid, text="⚠️ Access not found.")
         return
 
-    # User clicks "I Have Paid" -> prompts user to enter TXN ID
+    # User clicks "I Have Paid" -> fast response & prompts user to enter TXN ID
     if data.startswith("pay_manual_req:"):
         order_id = data.split(":", 1)[1]
-        order = pending_payments_col.find_one({"_id": order_id})
+        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if not order or order["user_id"] != uid:
             await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
             return
@@ -555,25 +556,25 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"कृपया payment की <b>TXN ID (Transaction ID / UTR)</b> यहाँ type करके भेजें ताकि admin verify कर सके।"
         )
         try:
-            await query.edit_message_caption(caption=prompt_text, parse_mode="HTML")
+            if query.message and query.message.photo:
+                await query.edit_message_caption(caption=prompt_text, reply_markup=None, parse_mode="HTML")
+            else:
+                await query.edit_message_text(text=prompt_text, reply_markup=None, parse_mode="HTML")
         except Exception:
-            try:
-                await query.edit_message_text(text=prompt_text, parse_mode="HTML")
-            except Exception:
-                await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
+            await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
         return
 
     if data.startswith("pay_gw_check:"):
         order_id = data.split(":", 1)[1]
-        order = pending_payments_col.find_one({"_id": order_id})
+        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if not order or order["user_id"] != uid:
             await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
             return
 
         is_paid = await verify_gateway_payment(order_id)
         if is_paid:
-            grant_paid_access(uid, order["item_id"], order["item_type"], mode="gateway")
-            pending_payments_col.update_one({"_id": order_id}, {"$set": {"status": "paid"}})
+            await asyncio.to_thread(grant_paid_access, uid, order["item_id"], order["item_type"], "gateway")
+            await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
             try:
                 await query.edit_message_text("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
             except Exception:
@@ -589,13 +590,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("adm_pay_ok:"):
         order_id = data.split(":", 1)[1]
-        order = pending_payments_col.find_one({"_id": order_id})
+        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if not order:
             await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Order not found.")
             return
 
-        pending_payments_col.update_one({"_id": order_id}, {"$set": {"status": "paid"}})
-        grant_paid_access(order["user_id"], order["item_id"], order["item_type"], mode="manual")
+        await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
+        await asyncio.to_thread(grant_paid_access, order["user_id"], order["item_id"], order["item_type"], "manual")
 
         done_text = f"✅ Approved Order <code>{html.escape(order_id)}</code> for user <code>{order['user_id']}</code>."
         try:
@@ -613,9 +614,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("adm_pay_no:"):
         order_id = data.split(":", 1)[1]
-        order = pending_payments_col.find_one({"_id": order_id})
+        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if order:
-            pending_payments_col.update_one({"_id": order_id}, {"$set": {"status": "rejected"}})
+            await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "rejected"}})
             await context.bot.send_message(
                 chat_id=order["user_id"],
                 text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और TXN ID के साथ दोबारा try करें।",
@@ -639,19 +640,20 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if uid in user_txn_states and msg.text:
         txn_id = msg.text.strip()
         order_id = user_txn_states.pop(uid)
-        order = pending_payments_col.find_one({"_id": order_id})
+        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
 
         if not order:
             await msg.reply_text("⚠️ Order expired या नहीं मिला।")
             return
 
         user_tag = order.get("user_tag") or format_user_tag(user)
-        pending_payments_col.update_one(
+        await asyncio.to_thread(
+            pending_payments_col.update_one,
             {"_id": order_id},
             {"$set": {"txn_id": txn_id, "user_tag": user_tag, "status": "txn_submitted", "submitted_at": time.time()}}
         )
 
-        title, _ = get_item_title_and_price(order["item_id"], order["item_type"])
+        title, _ = await asyncio.to_thread(get_item_title_and_price, order["item_id"], order["item_type"])
         admin_kb = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("✅ Approve", callback_data=f"adm_pay_ok:{order_id}"),
@@ -659,26 +661,27 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         ])
 
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(
-                f"🧾 <b>New Payment Verification Request</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>User:</b> {html.escape(user_tag)} (<code>{uid}</code>)\n"
-                f"🎬 <b>Item:</b> {html.escape(title)}\n"
-                f"💰 <b>Amount:</b> ₹{order['amount']}\n"
-                f"🆔 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
-                f"🔢 <b>TXN ID:</b> <code>{html.escape(txn_id)}</code>"
+        await asyncio.gather(
+            context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"🧾 <b>New Payment Verification Request</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"👤 <b>User:</b> {html.escape(user_tag)} (<code>{uid}</code>)\n"
+                    f"🎬 <b>Item:</b> {html.escape(title)}\n"
+                    f"💰 <b>Amount:</b> ₹{order['amount']}\n"
+                    f"🆔 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
+                    f"🔢 <b>TXN ID:</b> <code>{html.escape(txn_id)}</code>"
+                ),
+                reply_markup=admin_kb,
+                parse_mode="HTML"
             ),
-            reply_markup=admin_kb,
-            parse_mode="HTML"
-        )
-
-        await msg.reply_text(
-            f"⏳ <b>TXN ID Submitted!</b>\n\n"
-            f"TXN ID: <code>{html.escape(txn_id)}</code>\n"
-            f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
-            parse_mode="HTML"
+            msg.reply_text(
+                f"⏳ <b>TXN ID Submitted!</b>\n\n"
+                f"TXN ID: <code>{html.escape(txn_id)}</code>\n"
+                f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
+                parse_mode="HTML"
+            )
         )
         return
 
@@ -694,15 +697,18 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif msg.text: item_type = "text"
 
         title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
-        files_col.insert_one({
-            "_id": unique_id,
-            "title": title,
-            "price": None,
-            "item_type": item_type,
-            "file_id": file_id,
-            "caption": msg.caption or "",
-            "text": msg.text or ""
-        })
+        await asyncio.to_thread(
+            files_col.insert_one,
+            {
+                "_id": unique_id,
+                "title": title,
+                "price": None,
+                "item_type": item_type,
+                "file_id": file_id,
+                "caption": msg.caption or "",
+                "text": msg.text or ""
+            }
+        )
         del admin_states[uid]
         await msg.reply_text(
             f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
@@ -719,15 +725,18 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif msg.text: item_type = "text"
 
         title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
-        files_col.insert_one({
-            "_id": unique_id,
-            "title": title,
-            "price": None,
-            "item_type": item_type,
-            "file_id": file_id,
-            "caption": msg.caption or "",
-            "text": msg.text or ""
-        })
+        await asyncio.to_thread(
+            files_col.insert_one,
+            {
+                "_id": unique_id,
+                "title": title,
+                "price": None,
+                "item_type": item_type,
+                "file_id": file_id,
+                "caption": msg.caption or "",
+                "text": msg.text or ""
+            }
+        )
         batch_sessions[uid].append(unique_id)
         await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} ({html.escape(title)}) added to Batch.", parse_mode="HTML")
 
@@ -760,7 +769,9 @@ async def set_qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ किसी QR कोड की photo पर reply करके /setqr लिखें।")
         return
     qr_file_id = reply.photo[-1].file_id
-    settings_col.update_one({"_id": "qr_photo"}, {"$set": {"file_id": qr_file_id}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "qr_photo"}, {"$set": {"file_id": qr_file_id}}, upsert=True)
+    )
     await update.message.reply_text("✅ <b>QR Code Image Saved!</b> अब manual payment में यह bot के अंदर ही दिखेगी।", parse_mode="HTML")
 
 async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -778,8 +789,8 @@ async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ कृपया सही positive number में price डालें।")
         return
 
-    r1 = files_col.update_one({"_id": item_id}, {"$set": {"price": amount}})
-    r2 = batch_col.update_one({"_id": item_id}, {"$set": {"price": amount}})
+    r1 = await asyncio.to_thread(files_col.update_one, {"_id": item_id}, {"$set": {"price": amount}})
+    r2 = await asyncio.to_thread(batch_col.update_one, {"_id": item_id}, {"$set": {"price": amount}})
     if r1.matched_count or r2.matched_count:
         await update.message.reply_text(f"✅ <code>{html.escape(item_id)}</code> का price <b>₹{amount}</b> set कर दिया गया है।", parse_mode="HTML")
     else:
@@ -789,7 +800,9 @@ async def toggle_pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     new_val = not get_pay_enabled()
-    settings_col.update_one({"_id": "pay_enabled"}, {"$set": {"status": new_val}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "pay_enabled"}, {"$set": {"status": new_val}}, upsert=True)
+    )
     await update.message.reply_text(f"💳 Payment Mode is now <b>{'ENABLED 🟢' if new_val else 'DISABLED 🔴'}</b>", parse_mode="HTML")
 
 async def set_pay_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -799,7 +812,9 @@ async def set_pay_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Use: /setpaymode manual या /setpaymode gateway")
         return
     mode = context.args[0].lower()
-    settings_col.update_one({"_id": "pay_mode"}, {"$set": {"mode": mode}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "pay_mode"}, {"$set": {"mode": mode}}, upsert=True)
+    )
     await update.message.reply_text(f"⚙️ Payment verification mode set to <code>{html.escape(mode)}</code>.", parse_mode="HTML")
 
 async def set_upi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -809,7 +824,9 @@ async def set_upi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Use: /setupi &lt;your_upi_id&gt;\nCurrent: <code>{html.escape(get_upi_id())}</code>", parse_mode="HTML")
         return
     upi = context.args[0].strip()
-    settings_col.update_one({"_id": "upi_id"}, {"$set": {"upi": upi}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "upi_id"}, {"$set": {"upi": upi}}, upsert=True)
+    )
     await update.message.reply_text(f"✅ Personal UPI ID updated to <code>{html.escape(upi)}</code>.", parse_mode="HTML")
 
 async def set_earn_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,14 +836,18 @@ async def set_earn_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Use: /setearnlink &lt;URL&gt;\nCurrent: <code>{html.escape(get_current_earn_link())}</code>", parse_mode="HTML")
         return
     new_link = context.args[0].strip()
-    settings_col.update_one({"_id": "earn_link"}, {"$set": {"link": new_link}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "earn_link"}, {"$set": {"link": new_link}}, upsert=True)
+    )
     await update.message.reply_text(f"✅ Earning Link Updated: <code>{html.escape(new_link)}</code>", parse_mode="HTML")
 
 async def toggle_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     new_status = not get_ad_status()
-    settings_col.update_one({"_id": "ad_status"}, {"$set": {"status": new_status}}, upsert=True)
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "ad_status"}, {"$set": {"status": new_status}}, upsert=True)
+    )
     await update.message.reply_text(f"⚙️ Ads Mode is now <b>{'ENABLED 🟢' if new_status else 'DISABLED 🔴'}</b>", parse_mode="HTML")
 
 async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -842,15 +863,18 @@ async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif msg.text: item_type = "text"
 
         title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
-        files_col.insert_one({
-            "_id": unique_id,
-            "title": title,
-            "price": None,
-            "item_type": item_type,
-            "file_id": file_id,
-            "caption": msg.caption or "",
-            "text": msg.text or ""
-        })
+        await asyncio.to_thread(
+            files_col.insert_one,
+            {
+                "_id": unique_id,
+                "title": title,
+                "price": None,
+                "item_type": item_type,
+                "file_id": file_id,
+                "caption": msg.caption or "",
+                "text": msg.text or ""
+            }
+        )
         await update.message.reply_text(
             f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
             parse_mode="HTML"
@@ -870,7 +894,10 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Batch cancelled.")
             return
         batch_id = str(uuid.uuid4())[:8]
-        batch_col.insert_one({"_id": batch_id, "title": f"Batch ({len(files)} items)", "price": None, "files": files})
+        await asyncio.to_thread(
+            batch_col.insert_one,
+            {"_id": batch_id, "title": f"Batch ({len(files)} items)", "price": None, "files": files}
+        )
         del batch_sessions[admin_id]
         await update.message.reply_text(
             f"🎉 <b>Batch Created ({len(files)} items)!</b>\n\n<code>https://t.me/{BOT_USERNAME}?start={batch_id}</code>\n💡 Price set करें: /setprice {batch_id} 20",
@@ -889,7 +916,7 @@ async def send_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     broadcast_control["is_running"] = True
-    users = list(users_col.find())
+    users = await asyncio.to_thread(lambda: list(users_col.find()))
     total = len(users)
     success, failed = 0, 0
     broadcast_id = str(int(time.time()))
@@ -911,7 +938,10 @@ async def send_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.sleep(0.05)
 
     if sent_details:
-        broadcast_history_col.insert_one({"_id": broadcast_id, "sent_details": sent_details})
+        await asyncio.to_thread(
+            broadcast_history_col.insert_one,
+            {"_id": broadcast_id, "sent_details": sent_details}
+        )
 
     broadcast_control["is_running"] = False
     await status_msg.edit_text(f"✅ <b>Broadcast Completed!</b>\n🎯 Success: {success}\n❌ Failed: {failed}", parse_mode="HTML")
@@ -928,7 +958,7 @@ async def stop_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    histories = list(broadcast_history_col.find())
+    histories = await asyncio.to_thread(lambda: list(broadcast_history_col.find()))
     if not histories:
         await update.message.reply_text("📭 No broadcast history found.")
         return
@@ -943,15 +973,21 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 deleted_total += 1
             except Exception:
                 pass
-        broadcast_history_col.delete_one({"_id": h["_id"]})
+        await asyncio.to_thread(broadcast_history_col.delete_one, {"_id": h["_id"]})
 
     await status_msg.edit_text(f"✅ <b>Broadcast Deletion Completed!</b>\nDeleted {deleted_total} messages.", parse_mode="HTML")
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
+    u_cnt, f_cnt, b_cnt, p_cnt = await asyncio.gather(
+        asyncio.to_thread(users_col.count_documents, {}),
+        asyncio.to_thread(files_col.count_documents, {}),
+        asyncio.to_thread(batch_col.count_documents, {}),
+        asyncio.to_thread(paid_access_col.count_documents, {})
+    )
     await update.message.reply_text(
-        f"📊 <b>Stats:</b>\n👥 Users: {users_col.count_documents({})}\n📁 Files: {files_col.count_documents({})}\n📦 Batches: {batch_col.count_documents({})}\n💳 Paid Accesses: {paid_access_col.count_documents({})}",
+        f"📊 <b>Stats:</b>\n👥 Users: {u_cnt}\n📁 Files: {f_cnt}\n📦 Batches: {b_cnt}\n💳 Paid Accesses: {p_cnt}",
         parse_mode="HTML"
     )
 
@@ -965,7 +1001,13 @@ async def add_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = "@" + raw.split("t.me/")[-1].replace("+", "").replace("/", "") if "t.me/" in raw else (int(raw) if raw.replace("-", "").isdigit() else raw)
     try:
         chat = await context.bot.get_chat(target)
-        channels_col.update_one({"_id": chat.id}, {"$set": {"link": chat.invite_link or f"https://t.me/{chat.username}", "title": chat.title}}, upsert=True)
+        await asyncio.to_thread(
+            lambda: channels_col.update_one(
+                {"_id": chat.id},
+                {"$set": {"link": chat.invite_link or f"https://t.me/{chat.username}", "title": chat.title}},
+                upsert=True
+            )
+        )
         await update.message.reply_text(f"✅ Channel <b>{html.escape(chat.title)}</b> added successfully!", parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ Error: {html.escape(str(e))}", parse_mode="HTML")
@@ -978,14 +1020,14 @@ async def del_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     raw_input = context.args[0].strip()
     if raw_input.replace("-", "").isdigit():
-        res = channels_col.delete_one({"_id": int(raw_input)})
+        res = await asyncio.to_thread(channels_col.delete_one, {"_id": int(raw_input)})
     else:
         target = "@" + raw_input.split("t.me/")[-1].replace("+", "").replace("/", "").replace("@", "")
         try:
             chat = await context.bot.get_chat(target)
-            res = channels_col.delete_one({"_id": chat.id})
+            res = await asyncio.to_thread(channels_col.delete_one, {"_id": chat.id})
         except Exception:
-            res = channels_col.delete_one({"_id": target})
+            res = await asyncio.to_thread(channels_col.delete_one, {"_id": target})
 
     if res.deleted_count > 0:
         await update.message.reply_text(f"✅ Channel <code>{html.escape(raw_input)}</code> removed!", parse_mode="HTML")
@@ -995,7 +1037,7 @@ async def del_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    chs = list(channels_col.find())
+    chs = await asyncio.to_thread(lambda: list(channels_col.find()))
     if not chs:
         await update.message.reply_text("📑 No force-sub channels found.")
         return
