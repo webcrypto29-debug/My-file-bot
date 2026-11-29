@@ -88,9 +88,11 @@ def clean_label(raw_text: str, fallback: str, max_len: int = 35) -> str:
 def format_user_tag(user) -> str:
     if not user:
         return "Unknown User"
+    name = (user.full_name or "").strip()
+    if user.username and name:
+        return f"{name} (@{user.username})"
     if user.username:
         return f"@{user.username}"
-    name = (user.full_name or "").strip()
     return name if name else f"User {user.id}"
 
 def item_exists(item_id: str):
@@ -182,6 +184,22 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, mode: str = "m
         upsert=True
     )
 
+async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: dict, mode: str = "manual"):
+    order_id = order["_id"]
+    target_uid = int(order["user_id"])
+    item_id = order["item_id"]
+    item_type = order["item_type"]
+
+    await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
+    await asyncio.to_thread(grant_paid_access, target_uid, item_id, item_type, mode)
+
+    await context.bot.send_message(
+        chat_id=target_uid,
+        text="✅ <b>Payment Approved!</b> आपकी file भेजी जा रही है। अगली बार /myfiles या link से बिना payment के दोबारा मँगवा सकते हैं।",
+        parse_mode="HTML"
+    )
+    await send_requested_item_direct(context, target_uid, {"id": item_id, "type": item_type})
+
 async def verify_gateway_payment(order_id: str) -> bool:
     doc = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
     return bool(doc and doc.get("status") == "paid")
@@ -246,8 +264,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"Ads Galaxy Ping Error: {e}")
 
     try:
-        if not await asyncio.to_thread(users_col.find_one, {"_id": user_id}):
-            await asyncio.to_thread(users_col.insert_one, {"_id": user_id})
+        user_record = {
+            "_id": user_id,
+            "username": (user.username or "").lower(),
+            "full_name": user.full_name or ""
+        }
+        await asyncio.to_thread(users_col.update_one, {"_id": user_id}, {"$set": user_record}, upsert=True)
     except Exception as e:
         print(f"User DB Error: {e}")
 
@@ -340,6 +362,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "_id": order_id,
                         "user_id": user_id,
                         "user_tag": format_user_tag(user),
+                        "username": (user.username or "").lower(),
                         "item_id": base_id,
                         "item_type": item_type,
                         "amount": price,
@@ -350,6 +373,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
                 if mode == "manual":
+                    user_txn_states[user_id] = order_id
                     qr_photo_id = get_qr_photo_id()
                     pay_text = (
                         f"💳 <b>UPI Payment Details</b>\n"
@@ -360,22 +384,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                         f"━━━━━━━━━━━━━━━━━━\n\n"
                         f"1️⃣ ऊपर दिए गए QR या UPI ID पर <b>₹{price}</b> payment करें।\n"
-                        f"2️⃣ Payment करने के बाद नीचे <b>I Have Paid</b> दबाएँ और अपनी <b>TXN ID / Screenshot</b> भेजें।\n"
+                        f"2️⃣ Payment के बाद सीधे इसी chat में अपनी <b>TXN ID / UTR</b> लिखें या <b>Payment Screenshot</b> भेजें।\n"
                         f"3️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।"
                     )
-                    kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("💳 I Have Paid", callback_data=f"pay_manual_req:{order_id}")]
-                    ])
                     if qr_photo_id:
                         await context.bot.send_photo(
                             chat_id=user_id,
                             photo=qr_photo_id,
                             caption=pay_text,
-                            reply_markup=kb,
                             parse_mode="HTML"
                         )
                     else:
-                        await send_response(pay_text, reply_markup=kb)
+                        await send_response(pay_text)
                     return
                 else:
                     kb = InlineKeyboardMarkup([
@@ -539,49 +559,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=uid, text="⚠️ Access not found.")
         return
 
-    # User clicks "I Have Paid" -> immediately sets state and sends clear TXN ID / screenshot prompt
-    if data.startswith("pay_manual_req:"):
-        order_id = data.split(":", 1)[1].strip()
-        order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
-
-        if not order:
-            latest_session = await asyncio.to_thread(sessions_col.find_one, {"_id": uid})
-            if latest_session and latest_session.get("id"):
-                title, price = await asyncio.to_thread(
-                    get_item_title_and_price, latest_session["id"], latest_session["type"]
-                )
-                if price is not None:
-                    order = {
-                        "_id": order_id,
-                        "user_id": uid,
-                        "user_tag": format_user_tag(query.from_user),
-                        "item_id": latest_session["id"],
-                        "item_type": latest_session["type"],
-                        "amount": price,
-                        "mode": "manual",
-                        "status": "pending",
-                        "created_at": time.time()
-                    }
-                    await asyncio.to_thread(pending_payments_col.insert_one, order)
-
-        if not order:
-            await context.bot.send_message(
-                chat_id=uid,
-                text="❌ Order नहीं मिला। कृपया file link से /start दोबारा करें।"
-            )
-            return
-
-        user_txn_states[uid] = order_id
-        safe_order = html.escape(order_id)
-        prompt_text = (
-            f"✍️ <b>Payment Proof भेजें</b>\n\n"
-            f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
-            f"💰 <b>Amount:</b> ₹{order['amount']}\n\n"
-            f"कृपया अपनी <b>TXN ID / UTR नंबर</b> यहाँ लिखकर भेजें या <b>Payment Screenshot</b> भेजें।"
-        )
-        await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
-        return
-
     if data.startswith("pay_gw_check:"):
         order_id = data.split(":", 1)[1].strip()
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
@@ -613,8 +590,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Order not found.")
             return
 
-        await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
-        await asyncio.to_thread(grant_paid_access, order["user_id"], order["item_id"], order["item_type"], "manual")
+        await approve_order_and_deliver(context, order, mode="manual")
 
         done_text = f"✅ Approved Order <code>{html.escape(order_id)}</code> for user <code>{order['user_id']}</code>."
         try:
@@ -624,13 +600,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_caption(caption=done_text, parse_mode="HTML")
             except Exception:
                 await context.bot.send_message(chat_id=ADMIN_ID, text=done_text, parse_mode="HTML")
-
-        await context.bot.send_message(
-            chat_id=order["user_id"],
-            text="✅ <b>Payment Approved!</b> आपकी file भेजी जा रही है। अगली बार /myfiles या link से बिना payment के दोबारा मँगवा सकते हैं।",
-            parse_mode="HTML"
-        )
-        await send_requested_item_direct(context, order["user_id"], {"id": order["item_id"], "type": order["item_type"]})
         return
 
     if data.startswith("adm_pay_no:"):
@@ -640,7 +609,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "rejected"}})
             await context.bot.send_message(
                 chat_id=order["user_id"],
-                text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और TXN ID के साथ दोबारा try करें।",
+                text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और TXN ID / Screenshot के साथ दोबारा try करें।",
                 parse_mode="HTML"
             )
         rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
@@ -653,7 +622,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=ADMIN_ID, text=rej_text, parse_mode="HTML")
         return
 
-# ----------------- MESSAGE HANDLER (TXN ID / SCREENSHOT & ADMIN) -----------------
+# ----------------- MESSAGE HANDLER (DIRECT TXN ID / SCREENSHOT & ADMIN) -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.from_user:
@@ -661,23 +630,39 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = msg.from_user
     uid = user.id
 
-    if uid in user_txn_states:
-        proof_text = (msg.text or msg.caption or "").strip()
-        has_photo = bool(msg.photo)
+    await asyncio.to_thread(
+        users_col.update_one,
+        {"_id": uid},
+        {"$set": {"_id": uid, "username": (user.username or "").lower(), "full_name": user.full_name or ""}},
+        upsert=True
+    )
 
-        if not proof_text and not has_photo:
-            await msg.reply_text("⚠️ कृपया अपनी <b>TXN ID / UTR</b> लिखें या <b>Payment Screenshot</b> भेजें।", parse_mode="HTML")
-            return
+    proof_text = (msg.text or msg.caption or "").strip()
+    has_photo = bool(msg.photo)
 
-        order_id = user_txn_states.pop(uid)
+    order_id = user_txn_states.get(uid)
+    order = None
+    if order_id:
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
 
-        if not order:
-            await msg.reply_text("⚠️ Order expired या नहीं मिला।")
-            return
+    if not order and (proof_text or has_photo):
+        latest_orders = await asyncio.to_thread(
+            lambda: list(
+                pending_payments_col.find(
+                    {"user_id": uid, "status": {"$in": ["pending", "txn_submitted"]}}
+                ).sort("created_at", -1).limit(1)
+            )
+        )
+        if latest_orders:
+            order = latest_orders[0]
+            order_id = order["_id"]
 
-        txn_display = proof_text if proof_text else "Screenshot Attached"
-        user_tag = order.get("user_tag") or format_user_tag(user)
+    if order and (proof_text or has_photo):
+        user_txn_states.pop(uid, None)
+        txn_display = proof_text if proof_text else "Payment Screenshot"
+        user_tag = format_user_tag(user)
+        uname_clean = (user.username or "").strip()
+        username_line = f"@{html.escape(uname_clean)}" if uname_clean else "Not set"
 
         await asyncio.to_thread(
             pending_payments_col.update_one,
@@ -686,6 +671,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "$set": {
                     "txn_id": txn_display,
                     "user_tag": user_tag,
+                    "username": uname_clean.lower(),
                     "status": "txn_submitted",
                     "submitted_at": time.time()
                 }
@@ -703,11 +689,14 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         admin_text = (
             f"🧾 <b>New Payment Verification Request</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>User:</b> {html.escape(user_tag)} (<code>{uid}</code>)\n"
+            f"👤 <b>Name:</b> {html.escape(user.full_name or 'Unknown')}\n"
+            f"🔗 <b>Username:</b> {username_line}\n"
+            f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
             f"🎬 <b>Item:</b> {html.escape(title)}\n"
             f"💰 <b>Amount:</b> ₹{order['amount']}\n"
-            f"🆔 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
-            f"🔢 <b>TXN ID / Proof:</b> <code>{html.escape(txn_display)}</code>"
+            f"📦 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
+            f"🔢 <b>TXN ID / Proof:</b> <code>{html.escape(txn_display)}</code>\n"
+            f"⚡ <b>Quick Allow:</b> <code>/allow {uid}</code>"
         )
 
         try:
@@ -793,11 +782,80 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} ({html.escape(title)}) added to Batch.", parse_mode="HTML")
 
 # ----------------- ADMIN COMMANDS -----------------
+async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "⚠️ Use: <code>/allow @username</code> या <code>/allow &lt;txn_id&gt;</code> या <code>/allow &lt;user_id&gt;</code>",
+            parse_mode="HTML"
+        )
+        return
+
+    raw_key = " ".join(context.args).strip()
+    target_order = None
+
+    if raw_key.startswith("@"):
+        uname = raw_key[1:].strip().lower()
+        found = await asyncio.to_thread(
+            lambda: list(
+                pending_payments_col.find(
+                    {"username": uname, "status": {"$in": ["pending", "txn_submitted"]}}
+                ).sort("created_at", -1).limit(1)
+            )
+        )
+        if found:
+            target_order = found[0]
+        else:
+            udoc = await asyncio.to_thread(users_col.find_one, {"username": uname})
+            if udoc:
+                found_u = await asyncio.to_thread(
+                    lambda: list(
+                        pending_payments_col.find({"user_id": int(udoc["_id"])}).sort("created_at", -1).limit(1)
+                    )
+                )
+                if found_u:
+                    target_order = found_u[0]
+    elif raw_key.isdigit():
+        target_uid = int(raw_key)
+        found = await asyncio.to_thread(
+            lambda: list(
+                pending_payments_col.find(
+                    {"user_id": target_uid, "status": {"$in": ["pending", "txn_submitted"]}}
+                ).sort("created_at", -1).limit(1)
+            )
+        )
+        if not found:
+            found = await asyncio.to_thread(
+                lambda: list(pending_payments_col.find({"user_id": target_uid}).sort("created_at", -1).limit(1))
+            )
+        if found:
+            target_order = found[0]
+    else:
+        target_order = await asyncio.to_thread(
+            pending_payments_col.find_one,
+            {"txn_id": {"$regex": f"^{raw_key}$", "$options": "i"}}
+        )
+
+    if not target_order:
+        await update.message.reply_text(
+            f"⚠️ <code>{html.escape(raw_key)}</code> के लिए कोई order/user नहीं मिला।",
+            parse_mode="HTML"
+        )
+        return
+
+    await approve_order_and_deliver(context, target_order, mode="manual_allow")
+    await update.message.reply_text(
+        f"✅ User <code>{target_order['user_id']}</code> को Order <code>{html.escape(target_order['_id'])}</code> के लिए allow कर दिया गया है और file भेज दी गई है।",
+        parse_mode="HTML"
+    )
+
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     text = (
         f"🛠 <b>Admin Commands Guide:</b>\n\n"
+        f"/allow &lt;@username | txn_id | user_id&gt; - Allow user &amp; send file\n"
         f"/stats - Total users, files &amp; batches\n"
         f"/genlink - Reply to file/message to get single link\n"
         f"/batch - Start/finish multi-file batch link\n"
@@ -1108,6 +1166,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_panel))
+    app.add_handler(CommandHandler("allow", allow_user_cmd))
     app.add_handler(CommandHandler("togglead", toggle_ad))
     app.add_handler(CommandHandler("togglepay", toggle_pay_cmd))
     app.add_handler(CommandHandler("setpaymode", set_pay_mode_cmd))
