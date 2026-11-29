@@ -85,6 +85,14 @@ def clean_label(raw_text: str, fallback: str, max_len: int = 35) -> str:
         txt = fallback
     return txt[:max_len]
 
+def format_user_tag(user) -> str:
+    if not user:
+        return "Unknown User"
+    if user.username:
+        return f"@{user.username}"
+    name = (user.full_name or "").strip()
+    return name if name else f"User {user.id}"
+
 def item_exists(item_id: str):
     fdoc = files_col.find_one({"_id": item_id})
     if fdoc:
@@ -331,6 +339,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     {
                         "_id": order_id,
                         "user_id": user_id,
+                        "user_tag": format_user_tag(user),
                         "item_id": base_id,
                         "item_type": item_type,
                         "amount": price,
@@ -351,11 +360,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                         f"━━━━━━━━━━━━━━━━━━\n\n"
                         f"1️⃣ ऊपर दिए गए QR या UPI ID पर <b>₹{price}</b> payment करें।\n"
-                        f"2️⃣ Payment के बाद नीचे <b>Confirm This Payment</b> दबाएँ और अपनी <b>TXN ID</b> भेजें।\n"
-                        f"3️⃣ एक बार confirm होने पर इस item के लिए दोबारा payment नहीं करना होगा।"
+                        f"2️⃣ Payment करने के बाद नीचे <b>I Have Paid</b> दबाएँ और अपनी <b>TXN ID</b> भेजें।\n"
+                        f"3️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।"
                     )
                     kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("✅ Confirm This Payment", callback_data=f"pay_manual_req:{order_id}")]
+                        [InlineKeyboardButton("💳 I Have Paid", callback_data=f"pay_manual_req:{order_id}")]
                     ])
                     if qr_photo_id:
                         await context.bot.send_photo(
@@ -396,7 +405,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # साफ /start मैसेज (बिना किसी फालतू लिस्ट के)
     await send_response(
         "👋 <b>Welcome to Veronica Bot!</b>\n\n"
         "✨ Open a valid file link to get your content safely, या अपनी purchased files देखने के लिए /myfiles भेजें।"
@@ -501,6 +509,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
         return
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
     data = query.data
     uid = query.from_user.id
 
@@ -508,9 +522,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         param = data.replace("check_fsub_", "", 1)
         unjoined = await check_force_sub(context.bot, uid)
         if unjoined:
-            await query.answer("❌ Please join all required channels first!", show_alert=True)
+            await context.bot.send_message(chat_id=uid, text="❌ Please join all required channels first!")
         else:
-            await query.answer("✅ Verified!")
             context.args = [param] if param not in ["NO_PARAM", "None"] else []
             await start(update, context)
         return
@@ -520,69 +533,75 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(parts) == 3:
             _, itype, iid = parts
             if has_paid_access(uid, iid):
-                await query.answer("📥 Delivering your file...", show_alert=False)
                 await send_requested_item_direct(context, uid, {"id": iid, "type": itype})
             else:
-                await query.answer("⚠️ Access not found.", show_alert=True)
+                await context.bot.send_message(chat_id=uid, text="⚠️ Access not found.")
         return
 
+    # User clicks "I Have Paid" -> prompts user to enter TXN ID
     if data.startswith("pay_manual_req:"):
         order_id = data.split(":", 1)[1]
         order = pending_payments_col.find_one({"_id": order_id})
         if not order or order["user_id"] != uid:
-            await query.answer("❌ Order not found.", show_alert=True)
+            await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
             return
 
         user_txn_states[uid] = order_id
-        await query.answer("✍️ Please send your TXN ID now!", show_alert=True)
         safe_order = html.escape(order_id)
-        msg_txt = (
-            f"✍️ <b>Enter Your TXN ID</b>\n\n"
-            f"Order ID: <code>{safe_order}</code>\n"
-            f"कृपया अपनी payment की <b>TXN ID (Transaction ID / UTR)</b> type करके send करें।"
+        prompt_text = (
+            f"✍️ <b>Submit Your TXN ID</b>\n\n"
+            f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
+            f"💰 <b>Amount:</b> ₹{order['amount']}\n\n"
+            f"कृपया payment की <b>TXN ID (Transaction ID / UTR)</b> यहाँ type करके भेजें ताकि admin verify कर सके।"
         )
         try:
-            await query.edit_message_caption(caption=msg_txt, parse_mode="HTML")
+            await query.edit_message_caption(caption=prompt_text, parse_mode="HTML")
         except Exception:
             try:
-                await query.edit_message_text(text=msg_txt, parse_mode="HTML")
+                await query.edit_message_text(text=prompt_text, parse_mode="HTML")
             except Exception:
-                pass
+                await context.bot.send_message(chat_id=uid, text=prompt_text, parse_mode="HTML")
         return
 
     if data.startswith("pay_gw_check:"):
         order_id = data.split(":", 1)[1]
         order = pending_payments_col.find_one({"_id": order_id})
         if not order or order["user_id"] != uid:
-            await query.answer("❌ Order not found.", show_alert=True)
+            await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
             return
 
         is_paid = await verify_gateway_payment(order_id)
         if is_paid:
             grant_paid_access(uid, order["item_id"], order["item_type"], mode="gateway")
             pending_payments_col.update_one({"_id": order_id}, {"$set": {"status": "paid"}})
-            await query.answer("✅ Payment Confirmed!", show_alert=True)
-            await query.edit_message_text("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
+            try:
+                await query.edit_message_text("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
+            except Exception:
+                await context.bot.send_message(chat_id=uid, text="✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
             await send_requested_item_direct(context, uid, {"id": order["item_id"], "type": order["item_type"]})
         else:
-            await query.answer("⏳ Payment अभी pending या unverified है।", show_alert=True)
+            await context.bot.send_message(chat_id=uid, text="⏳ Payment अभी pending या unverified है।")
         return
 
     if uid != ADMIN_ID:
-        await query.answer("⛔ Admin only.", show_alert=True)
+        await context.bot.send_message(chat_id=uid, text="⛔ Admin only.")
         return
 
     if data.startswith("adm_pay_ok:"):
         order_id = data.split(":", 1)[1]
         order = pending_payments_col.find_one({"_id": order_id})
         if not order:
-            await query.answer("Order not found.", show_alert=True)
+            await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Order not found.")
             return
 
         pending_payments_col.update_one({"_id": order_id}, {"$set": {"status": "paid"}})
         grant_paid_access(order["user_id"], order["item_id"], order["item_type"], mode="manual")
-        await query.answer("✅ Approved!", show_alert=True)
-        await query.edit_message_text(f"✅ Approved Order <code>{html.escape(order_id)}</code> for user <code>{order['user_id']}</code>.", parse_mode="HTML")
+
+        done_text = f"✅ Approved Order <code>{html.escape(order_id)}</code> for user <code>{order['user_id']}</code>."
+        try:
+            await query.edit_message_text(done_text, parse_mode="HTML")
+        except Exception:
+            await context.bot.send_message(chat_id=ADMIN_ID, text=done_text, parse_mode="HTML")
 
         await context.bot.send_message(
             chat_id=order["user_id"],
@@ -602,8 +621,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और TXN ID के साथ दोबारा try करें।",
                 parse_mode="HTML"
             )
-        await query.answer("❌ Rejected.", show_alert=True)
-        await query.edit_message_text(f"❌ Rejected Order <code>{html.escape(order_id)}</code>.", parse_mode="HTML")
+        rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
+        try:
+            await query.edit_message_text(rej_text, parse_mode="HTML")
+        except Exception:
+            await context.bot.send_message(chat_id=ADMIN_ID, text=rej_text, parse_mode="HTML")
         return
 
 # ----------------- MESSAGE HANDLER (TXN ID & ADMIN) -----------------
@@ -611,7 +633,8 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.from_user:
         return
-    uid = msg.from_user.id
+    user = msg.from_user
+    uid = user.id
 
     if uid in user_txn_states and msg.text:
         txn_id = msg.text.strip()
@@ -622,9 +645,10 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("⚠️ Order expired या नहीं मिला।")
             return
 
+        user_tag = order.get("user_tag") or format_user_tag(user)
         pending_payments_col.update_one(
             {"_id": order_id},
-            {"$set": {"txn_id": txn_id, "status": "txn_submitted", "submitted_at": time.time()}}
+            {"$set": {"txn_id": txn_id, "user_tag": user_tag, "status": "txn_submitted", "submitted_at": time.time()}}
         )
 
         title, _ = get_item_title_and_price(order["item_id"], order["item_type"])
@@ -638,10 +662,10 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=ADMIN_ID,
             text=(
-                f"🧾 <b>Manual Payment TXN Submitted</b>\n"
+                f"🧾 <b>New Payment Verification Request</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>User ID:</b> <code>{uid}</code>\n"
-                f"🎬 <b>Item:</b> {html.escape(title)} (<code>{html.escape(order['item_id'])}</code>)\n"
+                f"👤 <b>User:</b> {html.escape(user_tag)} (<code>{uid}</code>)\n"
+                f"🎬 <b>Item:</b> {html.escape(title)}\n"
                 f"💰 <b>Amount:</b> ₹{order['amount']}\n"
                 f"🆔 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
                 f"🔢 <b>TXN ID:</b> <code>{html.escape(txn_id)}</code>"
@@ -651,9 +675,9 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         await msg.reply_text(
-            f"⏳ <b>TXN ID Received!</b>\n\n"
+            f"⏳ <b>TXN ID Submitted!</b>\n\n"
             f"TXN ID: <code>{html.escape(txn_id)}</code>\n"
-            f"आपका payment verification के लिए भेज दिया गया है। Approve होते ही file मिल जाएगी।",
+            f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
             parse_mode="HTML"
         )
         return
