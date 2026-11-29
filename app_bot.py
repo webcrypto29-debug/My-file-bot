@@ -79,6 +79,9 @@ admin_states = {}
 user_txn_states = {}
 batch_sessions = {}
 
+def is_admin(user_id: int) -> bool:
+    return int(user_id) == int(ADMIN_ID)
+
 def clean_label(raw_text: str, fallback: str, max_len: int = 35) -> str:
     txt = (raw_text or "").replace("\n", " ").replace("**", "").replace("`", "").strip()
     if not txt or txt.startswith("http://") or txt.startswith("https://") or txt.startswith("t.me/"):
@@ -607,8 +610,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(chat_id=uid, text="⏳ Payment अभी pending या unverified है।")
         return
 
-    if int(uid) != int(ADMIN_ID):
-        await context.bot.send_message(chat_id=uid, text="⛔ Admin only.")
+    # Strictly admin-only callbacks below
+    if not is_admin(uid):
         return
 
     if data.startswith("adm_pay_ok:"):
@@ -637,7 +640,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_update_query_msg(rej_text)
         return
 
-# ----------------- MESSAGE HANDLER (DIRECT TXN ID / SCREENSHOT & ADMIN) -----------------
+# ----------------- MESSAGE HANDLER -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.from_user:
@@ -652,6 +655,62 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert=True
     )
 
+    # 1. Admin single-file or batch creation takes priority (never treated as payment proof)
+    if is_admin(uid):
+        if admin_states.get(uid) == "WAITING_FOR_SINGLE_FILE":
+            unique_id = str(uuid.uuid4())[:8]
+            item_type, file_id = "text", None
+            if msg.document: item_type, file_id = "document", msg.document.file_id
+            elif msg.video: item_type, file_id = "video", msg.video.file_id
+            elif msg.photo: item_type, file_id = "photo", msg.photo[-1].file_id
+            elif msg.text: item_type = "text"
+
+            title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
+            await asyncio.to_thread(
+                files_col.insert_one,
+                {
+                    "_id": unique_id,
+                    "title": title,
+                    "price": None,
+                    "item_type": item_type,
+                    "file_id": file_id,
+                    "caption": msg.caption or "",
+                    "text": msg.text or ""
+                }
+            )
+            del admin_states[uid]
+            await msg.reply_text(
+                f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
+                parse_mode="HTML"
+            )
+            return
+
+        if uid in batch_sessions:
+            unique_id = str(uuid.uuid4())[:8]
+            item_type, file_id = "text", None
+            if msg.document: item_type, file_id = "document", msg.document.file_id
+            elif msg.video: item_type, file_id = "video", msg.video.file_id
+            elif msg.photo: item_type, file_id = "photo", msg.photo[-1].file_id
+            elif msg.text: item_type = "text"
+
+            title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
+            await asyncio.to_thread(
+                files_col.insert_one,
+                {
+                    "_id": unique_id,
+                    "title": title,
+                    "price": None,
+                    "item_type": item_type,
+                    "file_id": file_id,
+                    "caption": msg.caption or "",
+                    "text": msg.text or ""
+                }
+            )
+            batch_sessions[uid].append(unique_id)
+            await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} ({html.escape(title)}) added to Batch.", parse_mode="HTML")
+            return
+
+    # 2. User TXN ID / Screenshot payment proof flow
     proof_text = (msg.text or msg.caption or "").strip()
     has_photo = bool(msg.photo)
 
@@ -739,66 +798,10 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
             parse_mode="HTML"
         )
-        return
 
-    if int(uid) != int(ADMIN_ID):
-        return
-
-    if admin_states.get(uid) == "WAITING_FOR_SINGLE_FILE":
-        unique_id = str(uuid.uuid4())[:8]
-        item_type, file_id = "text", None
-        if msg.document: item_type, file_id = "document", msg.document.file_id
-        elif msg.video: item_type, file_id = "video", msg.video.file_id
-        elif msg.photo: item_type, file_id = "photo", msg.photo[-1].file_id
-        elif msg.text: item_type = "text"
-
-        title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or ""
-            }
-        )
-        del admin_states[uid]
-        await msg.reply_text(
-            f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
-            parse_mode="HTML"
-        )
-        return
-
-    if uid in batch_sessions:
-        unique_id = str(uuid.uuid4())[:8]
-        item_type, file_id = "text", None
-        if msg.document: item_type, file_id = "document", msg.document.file_id
-        elif msg.video: item_type, file_id = "video", msg.video.file_id
-        elif msg.photo: item_type, file_id = "photo", msg.photo[-1].file_id
-        elif msg.text: item_type = "text"
-
-        title = clean_label(msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "", unique_id, 50)
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or ""
-            }
-        )
-        batch_sessions[uid].append(unique_id)
-        await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} ({html.escape(title)}) added to Batch.", parse_mode="HTML")
-
-# ----------------- ADMIN COMMANDS -----------------
+# ----------------- ADMIN COMMANDS (STRICTLY ADMIN_ID ONLY) -----------------
 async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text(
@@ -866,7 +869,7 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def toggle_earn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if int(update.effective_user.id) != int(ADMIN_ID):
+    if not is_admin(update.effective_user.id):
         return
     new_val = not get_earn_enabled()
     await asyncio.to_thread(
@@ -878,7 +881,7 @@ async def toggle_earn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     text = (
         f"🛠 <b>Admin Commands Guide:</b>\n\n"
@@ -900,7 +903,7 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML")
 
 async def set_qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     reply = update.message.reply_to_message
     if not reply or not reply.photo:
@@ -913,7 +916,7 @@ async def set_qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ <b>QR Code Image Saved!</b> अब manual payment में यह bot के अंदर ही दिखेगी।", parse_mode="HTML")
 
 async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if len(context.args) < 2:
         await update.message.reply_text("⚠️ Use: /setprice &lt;file_or_batch_id&gt; &lt;amount&gt;", parse_mode="HTML")
@@ -935,7 +938,7 @@ async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ ID <code>{html.escape(item_id)}</code> नहीं मिली।", parse_mode="HTML")
 
 async def toggle_pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     new_val = not get_pay_enabled()
     await asyncio.to_thread(
@@ -944,7 +947,7 @@ async def toggle_pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"💳 Payment Mode is now <b>{'ENABLED 🟢' if new_val else 'DISABLED 🔴'}</b>", parse_mode="HTML")
 
 async def set_pay_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if not context.args or context.args[0].lower() not in ["manual", "gateway"]:
         await update.message.reply_text("⚠️ Use: /setpaymode manual या /setpaymode gateway")
@@ -956,7 +959,7 @@ async def set_pay_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"⚙️ Payment verification mode set to <code>{html.escape(mode)}</code>.", parse_mode="HTML")
 
 async def set_upi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text(f"⚠️ Use: /setupi &lt;your_upi_id&gt;\nCurrent: <code>{html.escape(get_upi_id())}</code>", parse_mode="HTML")
@@ -968,7 +971,7 @@ async def set_upi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Personal UPI ID updated to <code>{html.escape(upi)}</code>.", parse_mode="HTML")
 
 async def set_earn_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text(f"⚠️ Use: /setearnlink &lt;URL&gt;\nCurrent: <code>{html.escape(get_current_earn_link())}</code>", parse_mode="HTML")
@@ -980,7 +983,7 @@ async def set_earn_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Earning Link Updated: <code>{html.escape(new_link)}</code>", parse_mode="HTML")
 
 async def toggle_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     new_status = not get_ad_status()
     await asyncio.to_thread(
@@ -989,7 +992,7 @@ async def toggle_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"⚙️ Ads Mode is now <b>{'ENABLED 🟢' if new_status else 'DISABLED 🔴'}</b>", parse_mode="HTML")
 
 async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     msg = update.message.reply_to_message
     if msg:
@@ -1022,7 +1025,7 @@ async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("📥 <b>Send or forward the media/text now...</b>", parse_mode="HTML")
 
 async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     admin_id = update.effective_user.id
     if admin_id in batch_sessions:
@@ -1046,7 +1049,7 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📦 <b>Batch Mode Started!</b> Send files, then type /batch again to finish.", parse_mode="HTML")
 
 async def send_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     msg = update.message.reply_to_message
     if not msg:
@@ -1085,7 +1088,7 @@ async def send_ad(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status_msg.edit_text(f"✅ <b>Broadcast Completed!</b>\n🎯 Success: {success}\n❌ Failed: {failed}", parse_mode="HTML")
 
 async def stop_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if broadcast_control["is_running"]:
         broadcast_control["is_running"] = False
@@ -1094,7 +1097,7 @@ async def stop_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ No broadcast is currently running.")
 
 async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     histories = await asyncio.to_thread(lambda: list(broadcast_history_col.find()))
     if not histories:
@@ -1116,7 +1119,7 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status_msg.edit_text(f"✅ <b>Broadcast Deletion Completed!</b>\nDeleted {deleted_total} messages.", parse_mode="HTML")
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     u_cnt, f_cnt, b_cnt, p_cnt = await asyncio.gather(
         asyncio.to_thread(users_col.count_documents, {}),
@@ -1130,7 +1133,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def add_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("⚠️ Use: /addchannel @channel")
@@ -1151,7 +1154,7 @@ async def add_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Error: {html.escape(str(e))}", parse_mode="HTML")
 
 async def del_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text("⚠️ Use: /delchannel @channel or Channel ID")
@@ -1173,7 +1176,7 @@ async def del_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Channel <code>{html.escape(raw_input)}</code> not found.", parse_mode="HTML")
 
 async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     chs = await asyncio.to_thread(lambda: list(channels_col.find()))
     if not chs:
@@ -1192,7 +1195,11 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(cleanup_old_records, interval=43200, first=15)
 
+    # User commands
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("myfiles", my_files_command))
+
+    # Admin-only commands
     app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(CommandHandler("allow", allow_user_cmd))
     app.add_handler(CommandHandler("toggleearn", toggle_earn_cmd))
@@ -1204,7 +1211,6 @@ def main():
     app.add_handler(CommandHandler("setprice", set_price_cmd))
     app.add_handler(CommandHandler("genlink", genlink))
     app.add_handler(CommandHandler("batch", batch_command))
-    app.add_handler(CommandHandler("myfiles", my_files_command))
     app.add_handler(CommandHandler("sendad", send_ad))
     app.add_handler(CommandHandler("stopbroadcast", stop_broadcast))
     app.add_handler(CommandHandler("deletebroadcast", delete_broadcast))
