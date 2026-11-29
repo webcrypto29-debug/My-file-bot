@@ -47,10 +47,10 @@ MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sa
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
 
 WARNING_TEXT = (
-    "⚠️ 𝗪𝗔𝗥𝗡𝗜𝗡𝗚 ⚠️\n\n"
-    "𝗕𝗲𝗳𝗼𝗿𝗲 𝗗𝗼𝘄𝗻𝗹𝗼𝗮𝗱𝗶𝗻𝗴 𝘁𝗵𝗲 𝗠𝗼𝘃𝗶𝗲/𝗙𝗶𝗹𝗲(𝘀) 𝗣𝗹𝗲𝗮𝘀𝗲 𝗙𝗼𝗿𝘄𝗮𝗿𝗱 𝗧𝗵𝗲𝗺 𝘁𝗼 "
-    "𝗦𝗮𝘃𝗲𝗱 𝗠𝗲𝘀𝘀𝗮𝗴𝗲𝘀 𝗼𝗿 𝗔𝗻𝗼𝘁𝗵𝗲𝗿 𝗖𝗵𝗮𝘁, 𝗛𝗲𝗿𝗲 𝗧𝗵𝗲𝘆 𝗪𝗶𝗹𝗹 𝗕𝗲 𝗗𝗲𝗹𝗲𝘁𝗲𝗱 𝗜𝗻 𝟮𝟰 𝗛𝗼𝘂𝗿𝘀 "
-    "𝗧𝗼 𝗔𝘃𝗼𝗶𝗱 𝗖𝗼𝗽𝘆𝗿𝗶𝗴𝗵𝘁 𝗶𝘀𝘀𝘂𝗲𝘀"
+    "⚠️ <b>WARNING</b> ⚠️\n\n"
+    "Before downloading the movie/file(s), please forward them to "
+    "<b>Saved Messages</b> or another chat. Here they will be auto-deleted in "
+    "<b>24 hours</b> to avoid copyright issues."
 )
 DELETE_TIME_SECONDS = 86400        # 24 Hours auto-delete for delivered files
 CLEANUP_AGE_SECONDS = 3 * 86400    # 3 Days cleanup for old logs/history/pending orders
@@ -117,6 +117,15 @@ def get_ad_status():
 def get_pay_enabled():
     try:
         st = settings_col.find_one({"_id": "pay_enabled"})
+        if st:
+            return st.get("status", True)
+    except Exception:
+        pass
+    return True
+
+def get_earn_enabled():
+    try:
+        st = settings_col.find_one({"_id": "earn_enabled"})
         if st:
             return st.get("status", True)
     except Exception:
@@ -283,7 +292,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def send_response(text, reply_markup=None, parse_mode="HTML"):
         try:
             if is_callback and update.callback_query and update.callback_query.message:
-                await update.callback_query.message.edit_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+                if update.callback_query.message.photo:
+                    await update.callback_query.message.edit_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
+                else:
+                    await update.callback_query.message.edit_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
             else:
                 await context.bot.send_message(chat_id=user_id, text=text, reply_markup=reply_markup, parse_mode=parse_mode)
         except Exception:
@@ -443,22 +455,29 @@ async def send_requested_item_direct(context, user_id, session):
         return
 
     try:
+        warn_msg = await context.bot.send_message(
+            chat_id=user_id,
+            text=WARNING_TEXT,
+            parse_mode="HTML"
+        )
+        if warn_msg:
+            asyncio.create_task(delete_message_after_delay(context, user_id, warn_msg.message_id, DELETE_TIME_SECONDS))
+
         if item_type == "single":
             doc = await asyncio.to_thread(files_col.find_one, {"_id": item_id})
             if doc:
                 itype = doc.get("item_type")
-                orig_cap = doc.get("caption", "")
-                full_caption = f"{orig_cap}\n\n{WARNING_TEXT}".strip() if orig_cap else WARNING_TEXT
+                orig_cap = doc.get("caption") or None
 
                 sent_msg = None
                 if itype == "text":
-                    sent_msg = await context.bot.send_message(chat_id=user_id, text=f"{doc['text']}\n\n{WARNING_TEXT}")
+                    sent_msg = await context.bot.send_message(chat_id=user_id, text=doc.get("text", ""))
                 elif itype == "photo":
-                    sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=full_caption)
+                    sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=orig_cap)
                 elif itype == "video":
-                    sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=full_caption)
+                    sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=orig_cap)
                 else:
-                    sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=full_caption)
+                    sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=orig_cap)
 
                 if sent_msg:
                     asyncio.create_task(delete_message_after_delay(context, user_id, sent_msg.message_id, DELETE_TIME_SECONDS))
@@ -470,31 +489,31 @@ async def send_requested_item_direct(context, user_id, session):
                     doc = await asyncio.to_thread(files_col.find_one, {"_id": f_id})
                     if doc:
                         itype = doc.get("item_type")
-                        orig_cap = doc.get("caption", "")
-                        full_caption = f"{orig_cap}\n\n{WARNING_TEXT}".strip() if orig_cap else WARNING_TEXT
+                        orig_cap = doc.get("caption") or None
 
                         sent_msg = None
                         if itype == "text":
-                            sent_msg = await context.bot.send_message(chat_id=user_id, text=f"{doc['text']}\n\n{WARNING_TEXT}")
+                            sent_msg = await context.bot.send_message(chat_id=user_id, text=doc.get("text", ""))
                         elif itype == "photo":
-                            sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=full_caption)
+                            sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=orig_cap)
                         elif itype == "video":
-                            sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=full_caption)
+                            sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=orig_cap)
                         else:
-                            sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=full_caption)
+                            sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=orig_cap)
 
                         if sent_msg:
                             asyncio.create_task(delete_message_after_delay(context, user_id, sent_msg.message_id, DELETE_TIME_SECONDS))
                         await asyncio.sleep(0.5)
 
-        current_earn_link = get_current_earn_link()
-        earn_keyboard = [[InlineKeyboardButton("🔥 Earn Extra Money / Passive Income", url=current_earn_link)]]
-        await context.bot.send_message(
-            chat_id=user_id,
-            text="💰 <b>Want to earn passive income online?</b>\n\nClick the button below to join tasks and start earning:",
-            reply_markup=InlineKeyboardMarkup(earn_keyboard),
-            parse_mode="HTML"
-        )
+        if get_earn_enabled():
+            current_earn_link = get_current_earn_link()
+            earn_keyboard = [[InlineKeyboardButton("🔥 Earn Extra Money / Passive Income", url=current_earn_link)]]
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="💰 <b>Want to earn passive income online?</b>\n\nClick the button below to join tasks and start earning:",
+                reply_markup=InlineKeyboardMarkup(earn_keyboard),
+                parse_mode="HTML"
+            )
 
     except Exception as e:
         print(f"Delivery Error: {e}")
@@ -538,6 +557,18 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     uid = query.from_user.id
 
+    async def safe_update_query_msg(text_str, kb=None):
+        if query.message:
+            try:
+                if query.message.photo:
+                    await query.message.edit_caption(caption=text_str, reply_markup=kb, parse_mode="HTML")
+                else:
+                    await query.message.edit_text(text=text_str, reply_markup=kb, parse_mode="HTML")
+                return
+            except Exception:
+                pass
+        await context.bot.send_message(chat_id=uid, text=text_str, reply_markup=kb, parse_mode="HTML")
+
     if data.startswith("check_fsub_"):
         param = data.replace("check_fsub_", "", 1)
         unjoined = await check_force_sub(context.bot, uid)
@@ -570,10 +601,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_paid:
             await asyncio.to_thread(grant_paid_access, uid, order["item_id"], order["item_type"], "gateway")
             await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
-            try:
-                await query.edit_message_text("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
-            except Exception:
-                await context.bot.send_message(chat_id=uid, text="✅ <b>Payment Confirmed!</b> File भेजी जा रही है...", parse_mode="HTML")
+            await safe_update_query_msg("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...")
             await send_requested_item_direct(context, uid, {"id": order["item_id"], "type": order["item_type"]})
         else:
             await context.bot.send_message(chat_id=uid, text="⏳ Payment अभी pending या unverified है।")
@@ -591,15 +619,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         await approve_order_and_deliver(context, order, mode="manual")
-
         done_text = f"✅ Approved Order <code>{html.escape(order_id)}</code> for user <code>{order['user_id']}</code>."
-        try:
-            await query.edit_message_text(done_text, parse_mode="HTML")
-        except Exception:
-            try:
-                await query.edit_message_caption(caption=done_text, parse_mode="HTML")
-            except Exception:
-                await context.bot.send_message(chat_id=ADMIN_ID, text=done_text, parse_mode="HTML")
+        await safe_update_query_msg(done_text)
         return
 
     if data.startswith("adm_pay_no:"):
@@ -613,13 +634,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML"
             )
         rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
-        try:
-            await query.edit_message_text(rej_text, parse_mode="HTML")
-        except Exception:
-            try:
-                await query.edit_message_caption(caption=rej_text, parse_mode="HTML")
-            except Exception:
-                await context.bot.send_message(chat_id=ADMIN_ID, text=rej_text, parse_mode="HTML")
+        await safe_update_query_msg(rej_text)
         return
 
 # ----------------- MESSAGE HANDLER (DIRECT TXN ID / SCREENSHOT & ADMIN) -----------------
@@ -850,6 +865,18 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML"
     )
 
+async def toggle_earn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        return
+    new_val = not get_earn_enabled()
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "earn_enabled"}, {"$set": {"status": new_val}}, upsert=True)
+    )
+    await update.message.reply_text(
+        f"💰 Passive Income / Earn Box is now <b>{'ENABLED 🟢' if new_val else 'DISABLED 🔴'}</b>",
+        parse_mode="HTML"
+    )
+
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
@@ -865,6 +892,7 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/setupi &lt;upi_id&gt; - Set UPI ID (<code>{html.escape(get_upi_id())}</code>)\n"
         f"/setqr - Reply to QR photo to save QR\n"
         f"/togglead - ON/OFF Ad mode (<code>{get_ad_status()}</code>)\n"
+        f"/toggleearn - ON/OFF Earn box (<code>{get_earn_enabled()}</code>)\n"
         f"/setearnlink &lt;url&gt; - Set earning link\n"
         f"/sendad, /stopbroadcast, /deletebroadcast\n"
         f"/addchannel, /delchannel, /channels"
@@ -1167,6 +1195,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(CommandHandler("allow", allow_user_cmd))
+    app.add_handler(CommandHandler("toggleearn", toggle_earn_cmd))
     app.add_handler(CommandHandler("togglead", toggle_ad))
     app.add_handler(CommandHandler("togglepay", toggle_pay_cmd))
     app.add_handler(CommandHandler("setpaymode", set_pay_mode_cmd))
