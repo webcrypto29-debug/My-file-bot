@@ -175,10 +175,6 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, mode: str = "m
     )
 
 async def verify_gateway_payment(order_id: str) -> bool:
-    """
-    यहाँ अपना Payment Gateway (Razorpay / Cashfree / आदि) का ऑटो-वेरिफिकेशन API कॉल जोड़ें।
-    सफल पेमेंट होने पर True रिटर्न करें।
-    """
     doc = pending_payments_col.find_one({"_id": order_id})
     return bool(doc and doc.get("status") == "paid")
 
@@ -191,7 +187,6 @@ async def delete_message_after_delay(context: ContextTypes.DEFAULT_TYPE, chat_id
         print(f"❌ Failed to auto-delete message: {e}")
 
 async def cleanup_old_records(context: ContextTypes.DEFAULT_TYPE):
-    """हर 3 दिन पुराने broadcast_history और pending_payments रिकॉर्ड्स साफ करता है ताकि MongoDB हल्का रहे।"""
     cutoff = time.time() - CLEANUP_AGE_SECONDS
     try:
         for h in list(broadcast_history_col.find()):
@@ -401,35 +396,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    recent_batches = list(batch_col.find().limit(6))
-    recent_files = list(files_col.find().limit(8))
-    list_lines = []
-    buttons = []
-
-    for b in recent_batches:
-        bid = b["_id"]
-        btitle = clean_label(b.get("title") or "", f"Batch ({bid})", 30)
-        bprice = b.get("price")
-        price_str = f"₹{bprice}" if bprice is not None else "Price Not Set"
-        list_lines.append(f"📦 {html.escape(btitle)} — <b>{html.escape(price_str)}</b>")
-        btn_price = f"₹{bprice}" if bprice is not None else "Set Price"
-        buttons.append([InlineKeyboardButton(f"📦 {btitle[:22]} ({btn_price})", url=f"https://t.me/{BOT_USERNAME}?start={bid}")])
-
-    for f in recent_files:
-        fid = f["_id"]
-        ftitle = clean_label(f.get("title") or f.get("caption") or f.get("text") or "", f"File ({fid})", 30)
-        fprice = f.get("price")
-        price_str = f"₹{fprice}" if fprice is not None else "Price Not Set"
-        list_lines.append(f"🎬 {html.escape(ftitle)} — <b>{html.escape(price_str)}</b>")
-        btn_price = f"₹{fprice}" if fprice is not None else "Set Price"
-        buttons.append([InlineKeyboardButton(f"🎬 {ftitle[:22]} ({btn_price})", url=f"https://t.me/{BOT_USERNAME}?start={fid}")])
-
-    catalog_text = "\n".join(list_lines) if list_lines else "No items available right now."
+    # साफ /start मैसेज (बिना किसी फालतू लिस्ट के)
     await send_response(
-        f"👋 <b>Welcome to Veronica Bot!</b>\n\n"
-        f"📋 <b>Available Items:</b>\n{catalog_text}\n\n"
-        f"✨ Tap any item below या direct link open करें। /myfiles से अपनी purchased files देखें।",
-        reply_markup=InlineKeyboardMarkup(buttons[:10]) if buttons else None
+        "👋 <b>Welcome to Veronica Bot!</b>\n\n"
+        "✨ Open a valid file link to get your content safely, या अपनी purchased files देखने के लिए /myfiles भेजें।"
     )
 
 async def send_requested_item_direct(context, user_id, session):
@@ -440,7 +410,7 @@ async def send_requested_item_direct(context, user_id, session):
     if not exists_type:
         await context.bot.send_message(
             chat_id=user_id,
-            text="⚠️ यह file या batch अब उपलब्ध नहीं है (deleted)।"
+            text="⚠️ यह file या batch अब उपलब्ध नहीं है।"
         )
         return
 
@@ -501,33 +471,9 @@ async def send_requested_item_direct(context, user_id, session):
     except Exception as e:
         print(f"Delivery Error: {e}")
 
-# ----------------- /myfiles (USER PURCHASED FILES + ADMIN FILE MANAGER) -----------------
+# ----------------- /myfiles (USER PURCHASED FILES) -----------------
 async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-
-    if uid == ADMIN_ID:
-        files = list(files_col.find().limit(15))
-        total_files = files_col.count_documents({})
-        total_batches = batch_col.count_documents({})
-
-        if not files:
-            await update.message.reply_text("📂 Database में कोई file नहीं है।")
-            return
-
-        lines = [f"🗂 <b>Admin File Manager</b>", f"📊 Total Files: <code>{total_files}</code> | Batches: <code>{total_batches}</code>\n"]
-        keyboard = []
-        for idx, f in enumerate(files, 1):
-            f_id = f["_id"]
-            f_type = f.get("item_type", "file")
-            name = clean_label(f.get("title") or f.get("caption") or f.get("text") or "", f_id, 35)
-            price = f.get("price")
-            p_txt = f"₹{price}" if price is not None else "Not Set"
-            lines.append(f"{idx}. <b>{html.escape(name)}</b> (<code>{html.escape(f_id)}</code>) — {html.escape(f_type)} | {html.escape(p_txt)}")
-            keyboard.append([InlineKeyboardButton(f"🗑️ Delete: {name[:20]} ({f_id})", callback_data=f"del_file_{f_id}")])
-
-        keyboard.append([InlineKeyboardButton("⚠️ Clear ALL Files from DB", callback_data="del_all_files")])
-        await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-        return
 
     purchases = list(paid_access_col.find({"user_id": uid}))
     valid_items = []
@@ -660,39 +606,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"❌ Rejected Order <code>{html.escape(order_id)}</code>.", parse_mode="HTML")
         return
 
-    if data.startswith("del_file_"):
-        f_id = data.replace("del_file_", "", 1)
-        res1 = files_col.delete_one({"_id": f_id})
-        res2 = batch_col.delete_one({"_id": f_id})
-
-        if res1.deleted_count > 0 or res2.deleted_count > 0:
-            await query.answer(f"✅ {f_id} deleted!", show_alert=True)
-        else:
-            await query.answer("⚠️ Already deleted.", show_alert=True)
-
-        files = list(files_col.find().limit(15))
-        if not files:
-            await query.message.edit_text("📂 Database अब पूरी तरह खाली है।")
-            return
-
-        lines = [f"🗂 <b>Admin File Manager</b> (Remaining: <code>{files_col.count_documents({})}</code>)\n"]
-        keyboard = []
-        for idx, f in enumerate(files, 1):
-            fid = f["_id"]
-            ftype = f.get("item_type", "file")
-            name = clean_label(f.get("title") or f.get("caption") or f.get("text") or "", fid, 35)
-            lines.append(f"{idx}. <b>{html.escape(name)}</b> (<code>{html.escape(fid)}</code>) — {html.escape(ftype)}")
-            keyboard.append([InlineKeyboardButton(f"🗑️ Delete: {name[:20]} ({fid})", callback_data=f"del_file_{fid}")])
-
-        keyboard.append([InlineKeyboardButton("⚠️ Clear ALL Files from DB", callback_data="del_all_files")])
-        await query.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-
-    elif data == "del_all_files":
-        files_col.delete_many({})
-        batch_col.delete_many({})
-        await query.answer("🗑️ All files cleared!", show_alert=True)
-        await query.message.edit_text("🗑️ Database की सभी files और batches साफ़ कर दिए गए हैं!")
-
 # ----------------- MESSAGE HANDLER (TXN ID & ADMIN) -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -803,7 +716,6 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/stats - Total users, files &amp; batches\n"
         f"/genlink - Reply to file/message to get single link\n"
         f"/batch - Start/finish multi-file batch link\n"
-        f"/myfiles - View files with name &amp; delete them\n"
         f"/setprice &lt;id&gt; &lt;rupees&gt; - Set price manually\n"
         f"/togglepay - ON/OFF Paid mode (<code>{get_pay_enabled()}</code>)\n"
         f"/setpaymode manual|gateway - Switch mode (<code>{html.escape(get_pay_mode())}</code>)\n"
