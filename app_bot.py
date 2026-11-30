@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import html
 import asyncio
@@ -45,6 +46,9 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "MyFile727_bot")
 
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
+
+# इंस्ट्रक्शन में दिखाए जाने वाले उदाहरण UTR (इन्हें यूज़र भेजेगा तो बॉट रिजेक्ट करेगा)
+EXAMPLE_UTRS = {"412345678901", "609876543210"}
 
 WARNING_TEXT = (
     "⚠️ <b>WARNING</b> ⚠️\n\n"
@@ -106,6 +110,47 @@ def item_exists(item_id: str):
     if bdoc:
         return "batch", bdoc
     return None, None
+
+def validate_utr_text(raw_text: str) -> tuple[bool, str]:
+    """
+    केवल टेक्स्ट UTR को वैलिडेट करता है:
+    - ठीक 12 अंक (digits) होने चाहिए (मूवी/फ़ाइल का नाम, अक्षर, स्पेस या गलत लंबाई ब्लॉक)
+    - उदाहरण (example/dummy) UTR नहीं होना चाहिए
+    - पहले से इस्तेमाल (duplicate) नहीं होना चाहिए
+    """
+    cleaned = (raw_text or "").strip()
+
+    if not re.fullmatch(r"\d{12}", cleaned):
+        return (
+            False,
+            "❌ <b>गलत इनपुट! / Invalid Input!</b>\n\n"
+            "कृपया <b>मूवी या फ़ाइल का नाम</b> या कोई अन्य शब्द न भेजें।\n"
+            "पेमेंट के बाद केवल <b>12 अंकों का UTR / UPI Ref No.</b> भेजें (जैसे: <code>412345678901</code> — उदाहरण कॉपी न करें)।\n\n"
+            "Please do not send movie/file names or text.\n"
+            "Send <b>only a 12-digit UTR number</b> (do not copy-paste example numbers)."
+        )
+
+    if cleaned in EXAMPLE_UTRS:
+        return (
+            False,
+            "❌ <b>यह उदाहरण (Example) UTR नंबर है!</b>\n\n"
+            "मैसेज में दिया गया उदाहरण नंबर मान्य नहीं है। कृपया अपने <b>असली पेमेंट</b> का 12 अंकों का UTR नंबर भेजें।\n\n"
+            "This is an <b>example UTR</b> and cannot be used. Please send the <b>12-digit UTR from your actual payment</b>."
+        )
+
+    existing = pending_payments_col.find_one({
+        "txn_id": cleaned,
+        "status": {"$in": ["txn_submitted", "paid"]}
+    })
+    if existing:
+        return (
+            False,
+            "⚠️ <b>यह UTR पहले ही इस्तेमाल हो चुका है! / Duplicate UTR!</b>\n\n"
+            "एक UTR नंबर सिर्फ़ एक बार मान्य है। कृपया नया और सही 12 अंकों का UTR भेजें।\n\n"
+            "This UTR has already been used. Please send a fresh, valid 12-digit UTR."
+        )
+
+    return True, cleaned
 
 # ----------------- SETTINGS HELPERS -----------------
 def get_ad_status():
@@ -398,9 +443,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
                         f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                         f"━━━━━━━━━━━━━━━━━━\n\n"
-                        f"1️⃣ ऊपर दिए गए QR या UPI ID पर <b>₹{price}</b> payment करें।\n"
-                        f"2️⃣ Payment के बाद सीधे इसी chat में अपनी <b>TXN ID / UTR</b> लिखें या <b>Payment Screenshot</b> भेजें।\n"
-                        f"3️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।"
+                        f"1️⃣ ऊपर दिए गए QR या UPI ID पर ठीक <b>₹{price}</b> payment करें।\n"
+                        f"2️⃣ Payment के बाद केवल <b>12 अंकों का UTR / TXN ID</b> भेजें या <b>Payment Screenshot</b> भेजें।\n"
+                        f"3️⃣ <b>मूवी या फ़ाइल का नाम न लिखें</b> — केवल 12 अंकों का नंबर ही स्वीकार होगा।\n"
+                        f"   <i>(उदाहरण के लिए: <code>412345678901</code> या <code>609876543210</code> — यह सिर्फ़ उदाहरण है, कॉपी-पेस्ट न करें।)</i>\n"
+                        f"4️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।\n\n"
+                        f"────────────────────\n\n"
+                        f"1. Pay exact <b>₹{price}</b> via the QR or UPI ID above.\n"
+                        f"2. After payment, send <b>only the 12-digit UTR / TXN ID</b> or a <b>Payment Screenshot</b>.\n"
+                        f"3. <b>Do not type movie or file names</b> — digits only for text UTR.\n"
+                        f"   <i>(Example only: <code>412345678901</code> or <code>609876543210</code> — do not copy-paste examples.)</i>\n"
+                        f"4. Once approved, you won't need to pay again for this item."
                     )
                     if qr_photo_id:
                         await context.bot.send_photo(
@@ -633,7 +686,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "rejected"}})
             await context.bot.send_message(
                 chat_id=order["user_id"],
-                text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और TXN ID / Screenshot के साथ दोबारा try करें।",
+                text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और 12-अंकों का UTR / Screenshot के साथ दोबारा try करें।",
                 parse_mode="HTML"
             )
         rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
@@ -711,7 +764,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # 2. User TXN ID / Screenshot payment proof flow
-    proof_text = (msg.text or msg.caption or "").strip()
+    raw_text = (msg.text or "").strip()
     has_photo = bool(msg.photo)
 
     order_id = user_txn_states.get(uid)
@@ -719,7 +772,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if order_id:
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
 
-    if not order and (proof_text or has_photo):
+    if not order and (raw_text or has_photo):
         latest_orders = await asyncio.to_thread(
             lambda: list(
                 pending_payments_col.find(
@@ -731,9 +784,18 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             order = latest_orders[0]
             order_id = order["_id"]
 
-    if order and (proof_text or has_photo):
+    if order and (raw_text or has_photo):
+        if has_photo:
+            txn_display = (msg.caption or "").strip() or "Payment Screenshot"
+        else:
+            is_valid, err_or_utr = await asyncio.to_thread(validate_utr_text, raw_text)
+            if not is_valid:
+                # मूवी का नाम, डमी UTR, अक्षर, स्पेस या डुप्लीकेट UTR यहीं ब्लॉक होगा
+                await msg.reply_text(err_or_utr, parse_mode="HTML")
+                return
+            txn_display = err_or_utr
+
         user_txn_states.pop(uid, None)
-        txn_display = proof_text if proof_text else "Payment Screenshot"
         user_tag = format_user_tag(user)
         uname_clean = (user.username or "").strip()
         username_line = f"@{html.escape(uname_clean)}" if uname_clean else "Not set"
