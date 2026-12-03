@@ -1,6 +1,9 @@
 import os
 import re
 import io
+import hmac
+import base64
+import hashlib
 import time
 import html
 import asyncio
@@ -10,6 +13,7 @@ import certifi
 import pymongo
 import dns.resolver
 import requests
+from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import (
@@ -47,7 +51,33 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "MyFile727_bot")
 
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
-ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
+ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "").strip()
+
+# Optional fallback values (panel values always win)
+FALLBACK_UPI_CONFIG = {
+    "gateway_url": os.environ.get("UPI_GATEWAY_URL", "https://sukiuspanelshop.vipsite.in/v1").strip(),
+    "api_key": ENV_PAY_API_KEY,
+    "webhook_secret": os.environ.get("UPI_WEBHOOK_SECRET", "").strip(),
+    "expiry_minutes": 5,
+    "min_amount": 1.0,
+    "max_amount": 50000.0,
+    "default_price": None,
+    "enabled": False,
+}
+
+DEFAULT_UPI_TEXTS = {
+    "payment_text": (
+        "Pay within {expiry_minutes} minutes. Open any UPI app, scan the QR, and send the exact amount."
+    ),
+    "success_text": (
+        "Payment verified. Your file(s) are being delivered automatically."
+    ),
+    "expired_text": (
+        "Time is up. This payment order has expired."
+    ),
+}
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # इंस्ट्रक्शन में दिखाए जाने वाले उदाहरण UTR (इन्हें यूज़र भेजेगा तो बॉट रिजेक्ट करेगा)
 EXAMPLE_UTRS = {"412345678901", "609876543210"}
@@ -79,6 +109,28 @@ broadcast_history_col = db["broadcast_history"]
 sessions_col = db["sessions"]
 paid_access_col = db["paid_access"]
 pending_payments_col = db["pending_payments"]
+upi_settings_col = db["upi_gateway_settings"]
+upi_orders_col = db["upi_gateway_orders"]
+admin_audit_logs_col = db["admin_audit_logs"]
+
+def ensure_indexes_and_migration():
+    try:
+        upi_orders_col.create_index("gateway_order_id", unique=True, sparse=True)
+        upi_orders_col.create_index([("user_id", 1), ("status", 1)])
+        upi_orders_col.create_index([("created_at", -1)])
+        doc = upi_settings_col.find_one({"_id": "config"})
+        if not doc:
+            upi_settings_col.insert_one({
+                "_id": "config",
+                "panel": {},
+                "texts": dict(DEFAULT_UPI_TEXTS),
+                "alert_cooldowns": {},
+                "updated_at": time.time()
+            })
+    except Exception as e:
+        print(f"DB Init Warning: {e}")
+
+ensure_indexes_and_migration()
 
 broadcast_control = {"is_running": False}
 admin_states = {}
@@ -88,6 +140,192 @@ batch_sessions = {}
 def is_admin(user_id: int) -> bool:
     return int(user_id) == int(ADMIN_ID)
 
+def hr_line(length: int = 22) -> str:
+    return "━" * length
+
+def fmt_ist(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts or time.time(), tz=IST)
+    return dt.strftime("%d %b %Y, %I:%M %p IST")
+
+def fmt_money(val) -> str:
+    try:
+        return f"₹{float(val):.2f}"
+    except Exception:
+        return "₹0.00"
+
+def mask_secret_10_4(val: str) -> str:
+    if not val:
+        return "Not set"
+    s = str(val).strip()
+    if len(s) <= 14:
+        return "*" * len(s)
+    return f"{s[:10]}...{s[-4:]}"
+
+def log_admin_change(admin_uid: int, action: str, detail: str = ""):
+    try:
+        admin_audit_logs_col.insert_one({
+            "admin_id": int(admin_uid),
+            "action": action,
+            "detail": detail,
+            "created_at": time.time()
+        })
+    except Exception as e:
+        print(f"Audit log error: {e}")
+
+def get_upi_config_doc() -> dict:
+    try:
+        doc = upi_settings_col.find_one({"_id": "config"})
+        if doc:
+            return doc
+    except Exception:
+        pass
+    return {"_id": "config", "panel": {}, "texts": dict(DEFAULT_UPI_TEXTS), "alert_cooldowns": {}}
+
+def get_effective_upi_setting(key: str):
+    doc = get_upi_config_doc()
+    panel = doc.get("panel") or {}
+    if key in panel and panel[key] is not None and panel[key] != "":
+        return panel[key], "panel"
+    return FALLBACK_UPI_CONFIG.get(key), "file"
+
+def get_upi_texts() -> dict:
+    doc = get_upi_config_doc()
+    texts = dict(DEFAULT_UPI_TEXTS)
+    saved = doc.get("texts") or {}
+    for k in DEFAULT_UPI_TEXTS:
+        if saved.get(k):
+            texts[k] = saved[k]
+    return texts
+
+async def send_admin_alert_throttled(context: ContextTypes.DEFAULT_TYPE, alert_key: str, reason: str):
+    now = time.time()
+    doc = await asyncio.to_thread(get_upi_config_doc)
+    cooldowns = doc.get("alert_cooldowns") or {}
+    last_sent = float(cooldowns.get(alert_key, 0))
+    if now - last_sent < 1800:
+        return
+    await asyncio.to_thread(
+        lambda: upi_settings_col.update_one(
+            {"_id": "config"},
+            {"$set": {f"alert_cooldowns.{alert_key}": now}},
+            upsert=True
+        )
+    )
+    txt = (
+        f"⚠️ <b>Instant UPI Alert</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>Issue:</b> {html.escape(alert_key)}\n"
+        f"<b>Details:</b> {html.escape(reason)}\n"
+        f"<b>Time:</b> {html.escape(fmt_ist(now))}"
+        f"</blockquote>\n"
+        f"<i>Check Settings &gt; Instant UPI to fix configuration.</i>"
+    )
+    try:
+        await context.bot.send_message(chat_id=ADMIN_ID, text=txt, parse_mode="HTML")
+    except Exception as e:
+        print(f"Failed to send admin alert: {e}")
+
+async def notify_admin_item_delivered(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_tag: str,
+    user_id: int,
+    item_id: str,
+    item_type: str,
+    item_title: str,
+    amount_paid,
+    utr: str = "",
+):
+    utr_line = f"\n<b>UTR:</b> <code>{html.escape(str(utr))}</code>" if utr else ""
+    txt = (
+        f"📩 <b>File Delivered (Auto-Verified)</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>File / Batch:</b> {html.escape(item_title)}\n"
+        f"<b>Item ID:</b> <code>{html.escape(item_id)}</code> ({html.escape(item_type)})\n"
+        f"<b>User:</b> {html.escape(user_tag)} (<code>{user_id}</code>)\n"
+        f"<b>Amount:</b> <code>{fmt_money(amount_paid)}</code>{utr_line}\n"
+        f"<b>Time:</b> {html.escape(fmt_ist())}"
+        f"</blockquote>\n"
+        f"<i>Delivered automatically after payment confirmation.</i>"
+    )
+    try:
+        await context.bot.send_message(chat_id=ADMIN_ID, text=txt, parse_mode="HTML")
+    except Exception as e:
+        print(f"Failed to notify admin of delivery: {e}")
+
+# ----------------- GATEWAY HTTP HELPERS -----------------
+def _api_headers(api_key: str) -> dict:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+def _http_gateway_request(method: str, path: str, json_payload: dict | None = None, params: dict | None = None):
+    base_url, _ = get_effective_upi_setting("gateway_url")
+    api_key, _ = get_effective_upi_setting("api_key")
+    base_clean = (base_url or "https://sukiuspanelshop.vipsite.in/v1").rstrip("/")
+    if not api_key:
+        return None, {"code": "invalid_api_key", "message": "API key is not configured."}
+    url = f"{base_clean}{path}"
+    try:
+        resp = requests.request(
+            method=method.upper(),
+            url=url,
+            headers=_api_headers(api_key),
+            json=json_payload,
+            params=params,
+            timeout=12
+        )
+        data = resp.json() if resp.content else {}
+        if resp.status_code >= 400 or (isinstance(data, dict) and data.get("error")):
+            err_obj = data.get("error") if isinstance(data, dict) else {}
+            code = (err_obj or {}).get("code") or f"http_{resp.status_code}"
+            msg = (err_obj or {}).get("message") or resp.text[:200] or "Gateway request failed"
+            return None, {"code": code, "message": msg}
+        return data, None
+    except Exception as e:
+        return None, {"code": "network_error", "message": str(e)}
+
+async def gw_create_order(amount: float, order_id: str, expires_in: int, user_id: int, item_id: str):
+    payload = {
+        "amount": amount,
+        "order_id": order_id,
+        "expires_in": expires_in,
+        "metadata": {"user_id": int(user_id), "item_id": item_id},
+    }
+    return await asyncio.to_thread(_http_gateway_request, "POST", "/orders", payload, None)
+
+async def gw_get_order(order_ref: str):
+    return await asyncio.to_thread(_http_gateway_request, "GET", f"/orders/{order_ref}", None, None)
+
+async def gw_cancel_order(order_ref: str):
+    return await asyncio.to_thread(_http_gateway_request, "POST", f"/orders/{order_ref}/cancel", None, None)
+
+async def gw_get_account():
+    return await asyncio.to_thread(_http_gateway_request, "GET", "/account", None, None)
+
+def verify_fam_webhook_signature(raw_body: bytes, timestamp_header: str | None, signature_header: str | None) -> tuple[bool, str]:
+    secret, _ = get_effective_upi_setting("webhook_secret")
+    if not secret:
+        return False, "Webhook secret not configured"
+    if not timestamp_header or not signature_header:
+        return False, "Missing signature headers"
+    try:
+        ts_num = float(timestamp_header.strip())
+    except ValueError:
+        return False, "Invalid timestamp"
+    if abs(time.time() - ts_num) > 300:
+        return False, "Timestamp too old"
+    signed_payload = f"{timestamp_header.strip()}.".encode("utf-8") + raw_body
+    expected_hex = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    provided_hex = signature_header.strip().lower().removeprefix("sha256=")
+    if not hmac.compare_digest(expected_hex, provided_hex):
+        return False, "Invalid signature"
+    return True, "OK"
+
+# ----------------- EXISTING HELPERS -----------------
 def clean_label(raw_text: str, fallback: str, max_len: int = 35) -> str:
     txt = (raw_text or "").replace("\n", " ").replace("**", "").replace("`", "").strip()
     if not txt or txt.startswith("http://") or txt.startswith("https://") or txt.startswith("t.me/"):
@@ -148,7 +386,6 @@ def validate_utr_text(raw_text: str) -> tuple[bool, str]:
 
     return True, cleaned
 
-# ----------------- SETTINGS & GATEWAY HELPERS -----------------
 def get_ad_status():
     try:
         st = settings_col.find_one({"_id": "ad_status"})
@@ -185,22 +422,6 @@ def get_pay_mode():
         pass
     return "manual"
 
-def get_pay_api_key() -> str:
-    try:
-        st = settings_col.find_one({"_id": "pay_api_key"})
-        if st and st.get("api_key"):
-            return str(st["api_key"]).strip()
-    except Exception:
-        pass
-    return ENV_PAY_API_KEY
-
-def mask_api_key(key: str) -> str:
-    if not key:
-        return "Not Set"
-    if len(key) <= 6:
-        return "*" * len(key)
-    return f"{key[:4]}...{key[-4:]}"
-
 def get_upi_id():
     try:
         st = settings_col.find_one({"_id": "upi_id"})
@@ -229,9 +450,6 @@ def get_current_earn_link():
     return "https://t.me/MailTaskProBot?start=5911965767"
 
 def get_item_access_mode(item_id: str, item_type: str) -> str:
-    """
-    Returns 'ads', 'paid', or 'default' (follows global settings).
-    """
     col = files_col if item_type == "single" else batch_col
     doc = col.find_one({"_id": item_id})
     if doc:
@@ -253,6 +471,13 @@ def get_item_title_and_price(item_id: str, item_type: str):
         if bdoc:
             title = clean_label(bdoc.get("title") or "", f"Batch ({item_id})", 45)
             price = bdoc.get("price")
+    if price is None:
+        def_p, _ = get_effective_upi_setting("default_price")
+        if def_p is not None and def_p != "":
+            try:
+                price = float(def_p)
+            except Exception:
+                price = None
     return title, price
 
 def has_paid_access(user_id: int, item_id: str) -> bool:
@@ -264,46 +489,6 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, mode: str = "m
         {"$set": {"user_id": user_id, "item_id": item_id, "item_type": item_type, "paid_at": time.time(), "mode": mode}},
         upsert=True
     )
-
-def build_auto_qr_bytes(upi_payload: str) -> io.BytesIO | None:
-    """
-    Generates a QR code PNG in-memory if `qrcode` + `Pillow` are installed; returns None otherwise.
-    """
-    try:
-        import qrcode
-        qr = qrcode.QRCode(version=1, box_size=8, border=3)
-        qr.add_data(upi_payload)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="black", back_color="white")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        buf.seek(0)
-        buf.name = "payment_qr.png"
-        return buf
-    except Exception:
-        return None
-
-async def create_gateway_payment(order_id: str, amount: int, title: str) -> dict:
-    """
-    Prepares automatic gateway payment info using configured API key.
-    """
-    api_key = get_pay_api_key()
-    upi_id = get_upi_id()
-    upi_uri = f"upi://pay?pa={upi_id}&pn={requests.utils.quote(title[:40])}&am={amount}&cu=INR&tn={order_id}"
-    qr_buf = await asyncio.to_thread(build_auto_qr_bytes, upi_uri)
-    return {
-        "has_api_key": bool(api_key),
-        "upi_uri": upi_uri,
-        "qr_buf": qr_buf,
-        "gateway_ref": f"GW_{order_id}"
-    }
-
-async def verify_gateway_payment(order_id: str) -> bool:
-    """
-    Checks gateway order status. Returns True if marked paid in DB (e.g., via webhook/API/test).
-    """
-    doc = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
-    return bool(doc and doc.get("status") == "paid")
 
 async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: dict, mode: str = "manual"):
     order_id = order["_id"]
@@ -320,6 +505,446 @@ async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: d
         parse_mode="HTML"
     )
     await send_requested_item_direct(context, target_uid, {"id": item_id, "type": item_type})
+    title, price = await asyncio.to_thread(get_item_title_and_price, item_id, item_type)
+    await notify_admin_item_delivered(
+        context,
+        order.get("user_tag") or f"User {target_uid}",
+        target_uid,
+        item_id,
+        item_type,
+        title,
+        order.get("amount") if order.get("amount") is not None else (price or 0),
+        order.get("txn_id") or mode,
+    )
+
+# ----------------- DIRECT ITEM INSTANT UPI ORDER ENGINE -----------------
+def _mark_upi_order_paid_once_sync(order_doc_id: str, gateway_order_id: str, utr: str = ""):
+    updated = upi_orders_col.find_one_and_update(
+        {"_id": order_doc_id, "status": {"$ne": "paid"}},
+        {
+            "$set": {
+                "status": "paid",
+                "gateway_order_id": gateway_order_id,
+                "utr": utr,
+                "paid_at": time.time(),
+            }
+        },
+        return_document=pymongo.ReturnDocument.AFTER
+    )
+    return updated is not None
+
+def _extract_qr_photo_from_gw(gw_data: dict):
+    qr_url = (gw_data.get("qr_png_url") or "").strip()
+    if qr_url.startswith("http://") or qr_url.startswith("https://"):
+        try:
+            r = requests.get(qr_url, timeout=8)
+            if r.status_code == 200 and r.content:
+                buf = io.BytesIO(r.content)
+                buf.name = "upi_qr.png"
+                buf.seek(0)
+                return buf
+        except Exception:
+            pass
+
+    b64 = (gw_data.get("qr_base64") or "").strip()
+    qr_img = (gw_data.get("qr_image") or "").strip()
+    if not b64 and "base64," in qr_img:
+        b64 = qr_img.split("base64,", 1)[1].strip()
+    if b64:
+        try:
+            raw_bytes = base64.b64decode(b64)
+            buf = io.BytesIO(raw_bytes)
+            buf.name = "upi_qr.png"
+            buf.seek(0)
+            return buf
+        except Exception:
+            pass
+    return None
+
+async def start_direct_item_upi_payment(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user,
+    item_id: str,
+    item_type: str,
+    title: str,
+    price_val: float,
+    send_response_fn,
+):
+    uid = user.id
+    enabled, _ = get_effective_upi_setting("enabled")
+    if not enabled:
+        await send_response_fn("⏸ Payments are paused")
+        return
+
+    min_amt, _ = get_effective_upi_setting("min_amount")
+    max_amt, _ = get_effective_upi_setting("max_amount")
+    exp_min, _ = get_effective_upi_setting("expiry_minutes")
+    min_f = float(min_amt or 1)
+    max_f = float(max_amt or 50000)
+    exp_sec = max(120, min(3600, int(exp_min or 5) * 60))
+
+    if float(price_val) < min_f or float(price_val) > max_f:
+        await send_response_fn(
+            f"⚠️ Item price <code>{fmt_money(price_val)}</code> is outside allowed limits (<code>{fmt_money(min_f)}</code> – <code>{fmt_money(max_f)}</code>)."
+        )
+        return
+
+    now = time.time()
+    open_orders = await asyncio.to_thread(
+        lambda: list(upi_orders_col.find({"user_id": uid, "status": "pending"}))
+    )
+    if len(open_orders) >= 3:
+        await send_response_fn(
+            "⚠️ You already have <b>3 open payment orders</b>. Please complete or cancel one first."
+        )
+        return
+
+    recent_cnt = await asyncio.to_thread(
+        lambda: upi_orders_col.count_documents({"user_id": uid, "created_at": {"$gte": now - 60}})
+    )
+    if recent_cnt >= 6:
+        await send_response_fn("⏳ Too many requests. Please wait a minute and try again.")
+        return
+
+    local_order_id = f"FILE-{item_id}-{uid}-{uuid.uuid4().hex[:6].upper()}"[:64]
+    gw_data, err = await gw_create_order(float(price_val), local_order_id, exp_sec, uid, item_id)
+    if err:
+        code = err.get("code", "error")
+        msg = err.get("message", "Gateway error")
+        if code in ("invalid_api_key", "gmail_not_connected", "account_suspended"):
+            await send_admin_alert_throttled(context, code, msg)
+        await send_response_fn(
+            f"❌ Could not generate payment QR right now (<code>{html.escape(str(code))}</code>). Please try again."
+        )
+        return
+
+    gw_id = gw_data.get("id") or local_order_id
+    exact_amt = float(gw_data.get("amount", price_val))
+    asked_amt = float(gw_data.get("base_amount", price_val))
+    expires_at_str = gw_data.get("expires_at") or fmt_ist(now + exp_sec)
+    upi_id_str = (gw_data.get("upi_id") or "").strip()
+
+    order_doc = {
+        "_id": local_order_id,
+        "local_order_id": local_order_id,
+        "gateway_order_id": gw_id,
+        "user_id": uid,
+        "user_tag": format_user_tag(user),
+        "item_id": item_id,
+        "item_type": item_type,
+        "item_title": title,
+        "amount_asked": asked_amt,
+        "exact_amount": exact_amt,
+        "status": "pending",
+        "utr": "",
+        "qr_msg_id": None,
+        "expires_at": expires_at_str,
+        "created_at": now,
+        "paid_at": None,
+    }
+    await asyncio.to_thread(upi_orders_col.insert_one, order_doc)
+
+    texts = get_upi_texts()
+    exp_mins_display = max(2, min(60, exp_sec // 60))
+    hint_txt = texts["payment_text"].replace("{expiry_minutes}", str(exp_mins_display))
+    upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>" if upi_id_str else ""
+
+    caption = (
+        f"💳 <b>Instant UPI Payment</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>File / Batch:</b> {html.escape(title)}\n"
+        f"<b>Exact Amount:</b> <code>{fmt_money(exact_amt)}</code>\n"
+        f"<b>Rule:</b> Pay exact amount, including paise{upi_line}\n"
+        f"<b>Expires:</b> {html.escape(str(expires_at_str))}"
+        f"</blockquote>\n"
+        f"<i>{html.escape(hint_txt)}</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Check Status", callback_data=f"upi_chk:{local_order_id}"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"upi_can:{local_order_id}"),
+        ]
+    ])
+
+    qr_photo = await asyncio.to_thread(_extract_qr_photo_from_gw, gw_data)
+    sent_msg = None
+    if qr_photo:
+        sent_msg = await context.bot.send_photo(
+            chat_id=uid,
+            photo=qr_photo,
+            caption=caption,
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+    else:
+        sent_msg = await context.bot.send_message(
+            chat_id=uid,
+            text=caption,
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+
+    if sent_msg:
+        await asyncio.to_thread(
+            lambda: upi_orders_col.update_one({"_id": local_order_id}, {"$set": {"qr_msg_id": sent_msg.message_id}})
+        )
+
+async def finalize_upi_order_paid(context: ContextTypes.DEFAULT_TYPE, order: dict, gw_payload: dict | None = None):
+    local_id = order["_id"]
+    gw_id = (gw_payload or {}).get("id") or order.get("gateway_order_id") or local_id
+    uid = int(order["user_id"])
+    item_id = order["item_id"]
+    item_type = order["item_type"]
+    item_title = order.get("item_title") or item_id
+    paid_amt = float((gw_payload or {}).get("amount") or order.get("exact_amount") or order.get("amount_asked") or 0.0)
+    utr = (
+        (gw_payload or {}).get("utr")
+        or (gw_payload or {}).get("txn_id")
+        or order.get("utr")
+        or "Auto-UPI"
+    )
+
+    first_time = await asyncio.to_thread(
+        _mark_upi_order_paid_once_sync, local_id, gw_id, str(utr)
+    )
+    if not first_time:
+        return
+
+    await asyncio.to_thread(grant_paid_access, uid, item_id, item_type, "instant_upi")
+
+    qr_msg_id = order.get("qr_msg_id")
+    if qr_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=uid, message_id=int(qr_msg_id))
+        except Exception:
+            pass
+
+    texts = get_upi_texts()
+    success_msg = (
+        f"✅ <b>Payment Verified</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>File / Batch:</b> {html.escape(item_title)}\n"
+        f"<b>Amount Paid:</b> <code>{fmt_money(paid_amt)}</code>\n"
+        f"<b>UTR:</b> <code>{html.escape(str(utr))}</code>\n"
+        f"<b>Time:</b> {html.escape(fmt_ist())}"
+        f"</blockquote>\n"
+        f"<i>{html.escape(texts['success_text'])}</i>"
+    )
+    await context.bot.send_message(chat_id=uid, text=success_msg, parse_mode="HTML")
+
+    await send_requested_item_direct(context, uid, {"id": item_id, "type": item_type})
+    await notify_admin_item_delivered(
+        context,
+        order.get("user_tag") or f"User {uid}",
+        uid,
+        item_id,
+        item_type,
+        item_title,
+        paid_amt,
+        str(utr),
+    )
+
+async def finalize_upi_order_expired(context: ContextTypes.DEFAULT_TYPE, order: dict):
+    local_id = order["_id"]
+    uid = int(order["user_id"])
+    item_id = order.get("item_id", "")
+    await asyncio.to_thread(
+        lambda: upi_orders_col.update_one({"_id": local_id, "status": "pending"}, {"$set": {"status": "expired"}})
+    )
+    texts = get_upi_texts()
+    exp_text = (
+        f"⌛ <b>Time is up</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>File / Batch:</b> {html.escape(order.get('item_title') or item_id)}\n"
+        f"<b>Amount:</b> <code>{fmt_money(order.get('exact_amount') or order.get('amount_asked'))}</code>"
+        f"</blockquote>\n"
+        f"<i>{html.escape(texts['expired_text'])}</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Create new payment", callback_data=f"upi_new_pay:{item_id}")]
+    ])
+    qr_msg_id = order.get("qr_msg_id")
+    if qr_msg_id:
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=uid,
+                message_id=int(qr_msg_id),
+                caption=exp_text,
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(chat_id=uid, text=exp_text, reply_markup=kb, parse_mode="HTML")
+
+async def poll_open_upi_orders(context: ContextTypes.DEFAULT_TYPE):
+    open_orders = await asyncio.to_thread(
+        lambda: list(upi_orders_col.find({"status": "pending"}).limit(50))
+    )
+    for order in open_orders:
+        ref_id = order.get("gateway_order_id") or order["_id"]
+        data, err = await gw_get_order(ref_id)
+        if err:
+            code = err.get("code", "")
+            if code in ("invalid_api_key", "gmail_not_connected", "account_suspended"):
+                await send_admin_alert_throttled(context, code, err.get("message", code))
+            continue
+        st = (data.get("status") or "").lower().strip()
+        if st == "paid":
+            await finalize_upi_order_paid(context, order, data)
+        elif st == "expired":
+            await finalize_upi_order_expired(context, order)
+        elif st == "cancelled":
+            await asyncio.to_thread(
+                lambda oid=order["_id"]: upi_orders_col.update_one({"_id": oid, "status": "pending"}, {"$set": {"status": "cancelled"}})
+            )
+
+async def handle_verified_webhook_event(context: ContextTypes.DEFAULT_TYPE, raw_body: bytes, timestamp_hdr: str | None, sig_hdr: str | None):
+    ok, reason = verify_fam_webhook_signature(raw_body, timestamp_hdr, sig_hdr)
+    if not ok:
+        return False, reason
+    import json
+    payload = json.loads(raw_body.decode("utf-8"))
+    event = (payload.get("event") or "").strip()
+    order_ref = payload.get("order_id") or payload.get("id")
+    if event == "payment.verified" and order_ref:
+        order = await asyncio.to_thread(
+            lambda: upi_orders_col.find_one({"$or": [{"_id": order_ref}, {"gateway_order_id": payload.get("id") or order_ref}]})
+        )
+        if order:
+            await finalize_upi_order_paid(context, order, payload)
+    elif event == "order.expired" and order_ref:
+        order = await asyncio.to_thread(
+            lambda: upi_orders_col.find_one({"$or": [{"_id": order_ref}, {"gateway_order_id": payload.get("id") or order_ref}]})
+        )
+        if order and order.get("status") == "pending":
+            await finalize_upi_order_expired(context, order)
+    return True, "OK"
+
+# ----------------- ADMIN INSTANT UPI PANEL -----------------
+def _build_instant_upi_menu_text() -> str:
+    gw_url, gw_src = get_effective_upi_setting("gateway_url")
+    api_key, key_src = get_effective_upi_setting("api_key")
+    wh_sec, wh_src = get_effective_upi_setting("webhook_secret")
+    exp_min, exp_src = get_effective_upi_setting("expiry_minutes")
+    min_a, min_src = get_effective_upi_setting("min_amount")
+    max_a, max_src = get_effective_upi_setting("max_amount")
+    def_p, def_src = get_effective_upi_setting("default_price")
+    en_val, en_src = get_effective_upi_setting("enabled")
+    texts = get_upi_texts()
+    def_str = fmt_money(def_p) if def_p not in (None, "") else "Per-item only"
+
+    return (
+        f"⚙️ <b>Settings &gt; Instant UPI</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>"
+        f"<b>Status:</b> {'ON' if en_val else 'OFF'} ({en_src})\n"
+        f"<b>Gateway URL:</b> <code>{html.escape(str(gw_url))}</code> ({gw_src})\n"
+        f"<b>API Key:</b> <code>{html.escape(mask_secret_10_4(api_key))}</code> ({key_src})\n"
+        f"<b>Webhook Secret:</b> <code>{html.escape(mask_secret_10_4(wh_sec))}</code> ({wh_src})\n"
+        f"<b>Expiry:</b> <code>{exp_min}</code> min ({exp_src})\n"
+        f"<b>Min / Max:</b> <code>{fmt_money(min_a)}</code> / <code>{fmt_money(max_a)}</code> ({min_src}/{max_src})\n"
+        f"<b>Default Price:</b> <code>{def_str}</code> ({def_src})\n"
+        f"<b>Pay Text:</b> <i>{html.escape(texts['payment_text'][:45])}</i>\n"
+        f"<b>Success Text:</b> <i>{html.escape(texts['success_text'][:45])}</i>\n"
+        f"<b>Expired Text:</b> <i>{html.escape(texts['expired_text'][:45])}</i>"
+        f"</blockquote>\n"
+        f"<i>Direct file/batch pay (no Add Money wallet step).</i>"
+    )
+
+def _build_instant_upi_menu_kb() -> InlineKeyboardMarkup:
+    en_val, _ = get_effective_upi_setting("enabled")
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Set Gateway URL", callback_data="upi_cfg:gw_url"),
+            InlineKeyboardButton("Set API Key", callback_data="upi_cfg:api_key"),
+        ],
+        [
+            InlineKeyboardButton("Set Webhook Secret", callback_data="upi_cfg:wh_secret"),
+            InlineKeyboardButton("Set Expiry (min)", callback_data="upi_cfg:expiry"),
+        ],
+        [
+            InlineKeyboardButton("Set Min / Max", callback_data="upi_cfg:minmax"),
+            InlineKeyboardButton(f"Payments: {'ON' if en_val else 'OFF'}", callback_data="upi_cfg:toggle"),
+        ],
+        [
+            InlineKeyboardButton("Test Connection", callback_data="upi_cfg:test_conn"),
+            InlineKeyboardButton("Edit Texts", callback_data="upi_cfg:texts_menu"),
+        ],
+        [
+            InlineKeyboardButton("Payment Log", callback_data="upi_cfg:log:0"),
+            InlineKeyboardButton("Use File Values", callback_data="upi_cfg:reset_file"),
+        ],
+        [InlineKeyboardButton("Back", callback_data="upi_cfg:close")],
+    ])
+
+async def open_instant_upi_panel(update: Update, context: ContextTypes.DEFAULT_TYPE, edit_msg=None):
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        return
+    txt = _build_instant_upi_menu_text()
+    kb = _build_instant_upi_menu_kb()
+    if edit_msg:
+        try:
+            await edit_msg.edit_text(text=txt, reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(chat_id=uid, text=txt, reply_markup=kb, parse_mode="HTML")
+
+async def _render_payment_log_page(context: ContextTypes.DEFAULT_TYPE, uid: int, page: int, edit_msg=None):
+    page = max(0, int(page))
+    per_page = 5
+    orders = await asyncio.to_thread(
+        lambda: list(upi_orders_col.find().sort("created_at", -1).limit(20))
+    )
+    total_pages = max(1, (len(orders) + per_page - 1) // per_page)
+    page = min(page, total_pages - 1)
+    chunk = orders[page * per_page : (page + 1) * per_page]
+
+    if not chunk:
+        body = "No UPI orders yet."
+    else:
+        lines = []
+        for o in chunk:
+            st = o.get("status", "pending")
+            amt = fmt_money(o.get("exact_amount") or o.get("amount_asked"))
+            tm = fmt_ist(o.get("created_at"))
+            lines.append(f"<code>{o['user_id']}</code> | <code>{amt}</code> | <b>{st}</b> | {tm}")
+        body = "\n".join(lines)
+
+    txt = (
+        f"🧾 <b>Instant UPI Payment Log</b>\n"
+        f"{hr_line()}\n"
+        f"<blockquote>{body}</blockquote>\n"
+        f"<i>Page {page + 1}/{total_pages} (Last 20 orders)</i>"
+    )
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"upi_cfg:log:{page - 1}"))
+    if page + 1 < total_pages:
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"upi_cfg:log:{page + 1}"))
+
+    rows = [
+        [InlineKeyboardButton("🔄 Re-check Open Orders", callback_data=f"upi_cfg:recheck:{page}")],
+    ]
+    if nav_row:
+        rows.append(nav_row)
+    rows.append([InlineKeyboardButton("Back", callback_data="upi_cfg:home")])
+    kb = InlineKeyboardMarkup(rows)
+
+    if edit_msg:
+        try:
+            await edit_msg.edit_text(text=txt, reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(chat_id=uid, text=txt, reply_markup=kb, parse_mode="HTML")
 
 # ----------------- UTILITIES & CLEANUP -----------------
 async def delete_message_after_delay(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, delay: int):
@@ -479,6 +1104,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
 
                 mode = get_pay_mode()
+                if mode == "gateway":
+                    await start_direct_item_upi_payment(
+                        update, context, user, base_id, item_type, title, float(price), send_response
+                    )
+                    return
+
                 order_id = f"ORD_{uuid.uuid4().hex[:10].upper()}"
                 safe_title = html.escape(title)
                 safe_upi = html.escape(get_upi_id())
@@ -500,71 +1131,38 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     }
                 )
 
-                if mode == "manual":
-                    user_txn_states[user_id] = order_id
-                    qr_photo_id = get_qr_photo_id()
-                    pay_text = (
-                        f"💳 <b>UPI Payment Details</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n"
-                        f"🎬 <b>Item:</b> {safe_title}\n"
-                        f"💰 <b>Price:</b> ₹{price}\n"
-                        f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
-                        f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n\n"
-                        f"1️⃣ ऊपर दिए गए QR या UPI ID पर ठीक <b>₹{price}</b> payment करें।\n"
-                        f"2️⃣ Payment के बाद केवल <b>12 अंकों का UTR / TXN ID</b> भेजें या <b>Payment Screenshot</b> भेजें।\n"
-                        f"3️⃣ <b>मूवी या फ़ाइल का नाम न लिखें</b> — केवल 12 अंकों का नंबर ही स्वीकार होगा।\n"
-                        f"   <i>(उदाहरण के लिए: <code>412345678901</code> या <code>609876543210</code> — यह सिर्फ़ उदाहरण है, कॉपी-पेस्ट न करें।)</i>\n"
-                        f"4️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।\n\n"
-                        f"────────────────────\n\n"
-                        f"1. Pay exact <b>₹{price}</b> via the QR or UPI ID above.\n"
-                        f"2. After payment, send <b>only the 12-digit UTR / TXN ID</b> or a <b>Payment Screenshot</b>.\n"
-                        f"3. <b>Do not type movie or file names</b> — digits only for text UTR.\n"
-                        f"   <i>(Example only: <code>412345678901</code> or <code>609876543210</code> — do not copy-paste examples.)</i>\n"
-                        f"4. Once approved, you won't need to pay again for this item."
+                user_txn_states[user_id] = order_id
+                qr_photo_id = get_qr_photo_id()
+                pay_text = (
+                    f"💳 <b>UPI Payment Details</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"🎬 <b>Item:</b> {safe_title}\n"
+                    f"💰 <b>Price:</b> ₹{price}\n"
+                    f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
+                    f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n\n"
+                    f"1️⃣ ऊपर दिए गए QR या UPI ID पर ठीक <b>₹{price}</b> payment करें।\n"
+                    f"2️⃣ Payment के बाद केवल <b>12 अंकों का UTR / TXN ID</b> भेजें या <b>Payment Screenshot</b> भेजें।\n"
+                    f"3️⃣ <b>मूवी या फ़ाइल का नाम न लिखें</b> — केवल 12 अंकों का नंबर ही स्वीकार होगा।\n"
+                    f"   <i>(उदाहरण के लिए: <code>412345678901</code> या <code>609876543210</code> — यह सिर्फ़ उदाहरण है, कॉपी-पेस्ट न करें।)</i>\n"
+                    f"4️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।\n\n"
+                    f"────────────────────\n\n"
+                    f"1. Pay exact <b>₹{price}</b> via the QR or UPI ID above.\n"
+                    f"2. After payment, send <b>only the 12-digit UTR / TXN ID</b> or a <b>Payment Screenshot</b>.\n"
+                    f"3. <b>Do not type movie or file names</b> — digits only for text UTR.\n"
+                    f"   <i>(Example only: <code>412345678901</code> or <code>609876543210</code> — do not copy-paste examples.)</i>\n"
+                    f"4. Once approved, you won't need to pay again for this item."
+                )
+                if qr_photo_id:
+                    await context.bot.send_photo(
+                        chat_id=user_id,
+                        photo=qr_photo_id,
+                        caption=pay_text,
+                        parse_mode="HTML"
                     )
-                    if qr_photo_id:
-                        await context.bot.send_photo(
-                            chat_id=user_id,
-                            photo=qr_photo_id,
-                            caption=pay_text,
-                            parse_mode="HTML"
-                        )
-                    else:
-                        await send_response(pay_text)
-                    return
                 else:
-                    gw_info = await create_gateway_payment(order_id, int(price), title)
-                    if not gw_info["has_api_key"]:
-                        await send_response(
-                            "⚠️ <b>Automatic Gateway API Key Not Set!</b> Admin को <code>/setapikey</code> से API key सेट करनी होगी।"
-                        )
-                        return
-
-                    kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔄 Check Auto Payment Status", callback_data=f"pay_gw_check:{order_id}")]
-                    ])
-                    gw_text = (
-                        f"⚡ <b>Automatic Gateway Payment</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n"
-                        f"🎬 <b>Item:</b> {safe_title}\n"
-                        f"💰 <b>Price:</b> ₹{price}\n"
-                        f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
-                        f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n\n"
-                        f"QR या UPI से <b>₹{price}</b> payment करें और फिर नीचे <b>Check Auto Payment Status</b> दबाएँ।"
-                    )
-                    if gw_info["qr_buf"]:
-                        await context.bot.send_photo(
-                            chat_id=user_id,
-                            photo=gw_info["qr_buf"],
-                            caption=gw_text,
-                            reply_markup=kb,
-                            parse_mode="HTML"
-                        )
-                    else:
-                        await send_response(gw_text, reply_markup=kb)
-                    return
+                    await send_response(pay_text)
+                return
 
             if not use_ads:
                 await send_requested_item_direct(context, user_id, session_info)
@@ -580,7 +1178,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await send_response(
         "👋 <b>Welcome to Veronica Bot!</b>\n\n"
-        "✨ Open a valid file link to get your content safely, या अपनी purchased files देखने के लिए /myfiles भेजें।"
+        "✨ Open a valid file link to get your content safely, या अपनी files देखने के लिए /myfiles भेजें।"
     )
 
 async def send_requested_item_direct(context, user_id, session):
@@ -731,17 +1329,72 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(chat_id=uid, text="⚠️ Access not found.")
         return
 
+    if data.startswith("upi_new_pay:"):
+        item_id = data.split(":", 1)[1].strip()
+        itype, _ = await asyncio.to_thread(item_exists, item_id)
+        if not itype:
+            await context.bot.send_message(chat_id=uid, text="⚠️ File or batch not found.")
+            return
+        title, price = await asyncio.to_thread(get_item_title_and_price, item_id, itype)
+        if price is None:
+            await context.bot.send_message(chat_id=uid, text="⚠️ Price not set.")
+            return
+        async def _send_fn(t, rm=None):
+            await context.bot.send_message(chat_id=uid, text=t, reply_markup=rm, parse_mode="HTML")
+        await start_direct_item_upi_payment(update, context, query.from_user, item_id, itype, title, float(price), _send_fn)
+        return
+
+    if data.startswith("upi_chk:"):
+        local_id = data.split(":", 1)[1].strip()
+        order = await asyncio.to_thread(lambda: upi_orders_col.find_one({"_id": local_id}))
+        if not order or int(order.get("user_id", 0)) != int(uid):
+            await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
+            return
+        if order.get("status") == "paid":
+            await context.bot.send_message(chat_id=uid, text="✅ This payment is already verified and your file(s) were delivered.")
+            return
+        if order.get("status") == "expired":
+            await finalize_upi_order_expired(context, order)
+            return
+
+        ref_id = order.get("gateway_order_id") or local_id
+        gw_data, err = await gw_get_order(ref_id)
+        if err:
+            await context.bot.send_message(chat_id=uid, text="⏳ Still pending. Please try again in a few seconds.")
+            return
+        st = (gw_data.get("status") or "").lower().strip()
+        if st == "paid":
+            await finalize_upi_order_paid(context, order, gw_data)
+        elif st == "expired":
+            await finalize_upi_order_expired(context, order)
+        else:
+            await context.bot.send_message(chat_id=uid, text="⏳ Payment not received yet. Pay the exact amount including paise.")
+        return
+
+    if data.startswith("upi_can:"):
+        local_id = data.split(":", 1)[1].strip()
+        order = await asyncio.to_thread(lambda: upi_orders_col.find_one({"_id": local_id}))
+        if not order or int(order.get("user_id", 0)) != int(uid):
+            return
+        if order.get("status") == "pending":
+            ref_id = order.get("gateway_order_id") or local_id
+            await gw_cancel_order(ref_id)
+            await asyncio.to_thread(
+                lambda: upi_orders_col.update_one({"_id": local_id}, {"$set": {"status": "cancelled"}})
+            )
+            await safe_update_query_msg(
+                f"❌ <b>Order Cancelled</b>\n{hr_line()}\n<blockquote><b>Order ID:</b> <code>{html.escape(local_id)}</code></blockquote>\n<i>You can open the file link again anytime.</i>"
+            )
+        return
+
     if data.startswith("pay_gw_check:"):
         order_id = data.split(":", 1)[1].strip()
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if not order or int(order.get("user_id", 0)) != int(uid):
             await context.bot.send_message(chat_id=uid, text="❌ Order not found.")
             return
-
-        is_paid = await verify_gateway_payment(order_id)
-        if is_paid:
+        if order.get("status") == "paid":
             await asyncio.to_thread(grant_paid_access, uid, order["item_id"], order["item_type"], "gateway")
-            await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "paid"}})
             await safe_update_query_msg("✅ <b>Payment Confirmed!</b> File भेजी जा रही है...")
             await send_requested_item_direct(context, uid, {"id": order["item_id"], "type": order["item_type"]})
         else:
@@ -752,33 +1405,140 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(uid):
         return
 
-    if data.startswith("test_gw_pay:"):
-        test_order_id = data.split(":", 1)[1].strip()
-        await asyncio.to_thread(pending_payments_col.update_one, {"_id": test_order_id}, {"$set": {"status": "paid"}})
+    if data == "upi_cfg:home":
+        admin_states.pop(uid, None)
+        await open_instant_upi_panel(update, context, edit_msg=query.message)
+        return
+
+    if data == "upi_cfg:close":
+        admin_states.pop(uid, None)
+        await safe_update_query_msg("Closed Instant UPI settings.")
+        return
+
+    if data == "upi_cfg:toggle":
+        cur, _ = get_effective_upi_setting("enabled")
+        new_val = not bool(cur)
+        await asyncio.to_thread(
+            lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.enabled": new_val}}, upsert=True)
+        )
+        log_admin_change(uid, "toggle_payments", f"enabled={new_val}")
+        await open_instant_upi_panel(update, context, edit_msg=query.message)
+        return
+
+    if data == "upi_cfg:reset_file":
+        await asyncio.to_thread(
+            lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel": {}}}, upsert=True)
+        )
+        log_admin_change(uid, "reset_to_file_values", "cleared panel overrides")
+        await open_instant_upi_panel(update, context, edit_msg=query.message)
+        return
+
+    if data == "upi_cfg:test_conn":
+        acct, err = await gw_get_account()
+        if err:
+            code = err.get("code", "error")
+            msg = err.get("message", "Connection failed")
+            if code in ("invalid_api_key", "gmail_not_connected", "account_suspended"):
+                await send_admin_alert_throttled(context, code, msg)
+            status_word = {
+                "invalid_api_key": "wrong key",
+                "gmail_not_connected": "Gmail not connected",
+                "account_suspended": "account suspended",
+            }.get(code, msg)
+            res_txt = (
+                f"🔌 <b>Connection Test</b>\n{hr_line()}\n"
+                f"<blockquote><b>Result:</b> {html.escape(status_word)}\n<b>Detail:</b> {html.escape(str(msg))}</blockquote>"
+            )
+        else:
+            gmail_ok = bool((acct or {}).get("gmail_connected", True))
+            acct_st = (acct or {}).get("status", "active")
+            word = "connected" if gmail_ok else "Gmail not connected"
+            res_txt = (
+                f"🔌 <b>Connection Test</b>\n{hr_line()}\n"
+                f"<blockquote><b>Result:</b> {html.escape(word)}\n<b>Account:</b> {html.escape(str(acct_st))}</blockquote>"
+            )
         await safe_update_query_msg(
-            f"🧪 <b>Test Gateway Paid Simulated!</b>\nOrder: <code>{html.escape(test_order_id)}</code>\nअब आप 'Check Test Status' दबाकर verification flow देख सकते हैं (बिना कोई file भेजे)।",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Check Test Status", callback_data=f"test_gw_chk:{test_order_id}")],
-                [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
-            ])
+            res_txt,
+            InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="upi_cfg:home")]])
         )
         return
 
-    if data.startswith("test_gw_chk:"):
-        test_order_id = data.split(":", 1)[1].strip()
-        is_paid = await verify_gateway_payment(test_order_id)
-        status_str = "PAID ✅" if is_paid else "PENDING ⏳"
-        await safe_update_query_msg(
-            f"🧪 <b>Test Status Result</b>\nOrder: <code>{html.escape(test_order_id)}</code>\nStatus: <b>{status_str}</b>",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Simulate Paid", callback_data=f"test_gw_pay:{test_order_id}")],
-                [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
-            ])
+    if data == "upi_cfg:texts_menu":
+        texts = get_upi_texts()
+        txt = (
+            f"✏️ <b>Edit Instant UPI Texts</b>\n{hr_line()}\n"
+            f"<blockquote>"
+            f"<b>Payment:</b> <i>{html.escape(texts['payment_text'])}</i>\n"
+            f"<b>Success:</b> <i>{html.escape(texts['success_text'])}</i>\n"
+            f"<b>Expired:</b> <i>{html.escape(texts['expired_text'])}</i>"
+            f"</blockquote>"
         )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("Edit Pay Text", callback_data="upi_txt:set:payment_text"),
+                InlineKeyboardButton("Reset Pay", callback_data="upi_txt:rst:payment_text"),
+            ],
+            [
+                InlineKeyboardButton("Edit Success Text", callback_data="upi_txt:set:success_text"),
+                InlineKeyboardButton("Reset Success", callback_data="upi_txt:rst:success_text"),
+            ],
+            [
+                InlineKeyboardButton("Edit Expired Text", callback_data="upi_txt:set:expired_text"),
+                InlineKeyboardButton("Reset Expired", callback_data="upi_txt:rst:expired_text"),
+            ],
+            [InlineKeyboardButton("Back", callback_data="upi_cfg:home")],
+        ])
+        await safe_update_query_msg(txt, kb)
         return
 
-    if data == "test_gw_new":
-        await run_admin_gateway_test(uid, context, amount=10, edit_msg=query.message)
+    if data.startswith("upi_txt:rst:"):
+        t_key = data.split(":", 2)[2].strip()
+        if t_key in DEFAULT_UPI_TEXTS:
+            await asyncio.to_thread(
+                lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {f"texts.{t_key}": DEFAULT_UPI_TEXTS[t_key]}}, upsert=True)
+            )
+            log_admin_change(uid, "reset_upi_text", t_key)
+        query.data = "upi_cfg:texts_menu"
+        await callback_handler(update, context)
+        return
+
+    if data.startswith("upi_txt:set:"):
+        t_key = data.split(":", 2)[2].strip()
+        if t_key in DEFAULT_UPI_TEXTS:
+            admin_states[uid] = f"UPI_SET_TEXT:{t_key}"
+            await safe_update_query_msg(
+                f"✏️ Send the new text for <b>{html.escape(t_key)}</b>:",
+                InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="upi_cfg:texts_menu")]])
+            )
+        return
+
+    if data.startswith("upi_cfg:log:"):
+        pg = int(data.split(":", 2)[2].strip() or "0")
+        await _render_payment_log_page(context, uid, pg, edit_msg=query.message)
+        return
+
+    if data.startswith("upi_cfg:recheck:"):
+        pg = int(data.split(":", 2)[2].strip() or "0")
+        await poll_open_upi_orders(context)
+        await _render_payment_log_page(context, uid, pg, edit_msg=query.message)
+        return
+
+    if data.startswith("upi_cfg:"):
+        field = data.split(":", 1)[1].strip()
+        prompts = {
+            "gw_url": ("UPI_SET:gw_url", "Send Gateway URL (e.g. <code>https://sukiuspanelshop.vipsite.in/v1</code>):"),
+            "api_key": ("UPI_SET:api_key", "Send API Key (message will be deleted immediately):"),
+            "wh_secret": ("UPI_SET:wh_secret", "Send Webhook Secret (message will be deleted immediately):"),
+            "expiry": ("UPI_SET:expiry", "Send Expiry in minutes (2 to 60, default 5):"),
+            "minmax": ("UPI_SET:minmax", "Send Min and Max amount separated by space (e.g. <code>1 50000</code>):"),
+        }
+        if field in prompts:
+            st_code, prompt_txt = prompts[field]
+            admin_states[uid] = st_code
+            await safe_update_query_msg(
+                f"⚙️ {prompt_txt}",
+                InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="upi_cfg:home")]])
+            )
         return
 
     if data.startswith("adm_pay_ok:"):
@@ -818,9 +1578,93 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(
         users_col.update_one,
         {"_id": uid},
-        {"$set": {"_id": uid, "username": (user.username or "").lower(), "full_name": user.full_name or ""}},
+        {"$set": {"username": (user.username or "").lower(), "full_name": user.full_name or ""}},
         upsert=True
     )
+
+    raw_text = (msg.text or "").strip()
+    has_photo = bool(msg.photo)
+
+    # 0. Admin Instant UPI panel input flow
+    if is_admin(uid) and uid in admin_states and raw_text:
+        st = admin_states[uid]
+        if st.startswith("UPI_SET:"):
+            field = st.split(":", 1)[1]
+            if field in ("api_key", "wh_secret"):
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+                if not raw_text:
+                    admin_states.pop(uid, None)
+                    await open_instant_upi_panel(update, context)
+                    return
+                db_key = "panel.api_key" if field == "api_key" else "panel.webhook_secret"
+                await asyncio.to_thread(
+                    lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {db_key: raw_text}}, upsert=True)
+                )
+                log_admin_change(uid, f"set_{field}", f"masked={mask_secret_10_4(raw_text)}")
+                admin_states.pop(uid, None)
+                await open_instant_upi_panel(update, context)
+                return
+
+            if field == "gw_url":
+                if not (raw_text.startswith("https://") or raw_text.startswith("http://")):
+                    await msg.reply_text("⚠️ Enter a valid http(s) URL.")
+                    return
+                await asyncio.to_thread(
+                    lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.gateway_url": raw_text.rstrip("/")}}, upsert=True)
+                )
+                log_admin_change(uid, "set_gateway_url", raw_text.rstrip("/"))
+                admin_states.pop(uid, None)
+                await open_instant_upi_panel(update, context)
+                return
+
+            if field == "expiry":
+                try:
+                    mins = int(raw_text)
+                    if mins < 2 or mins > 60:
+                        raise ValueError()
+                except ValueError:
+                    await msg.reply_text("⚠️ Expiry must be an integer between 2 and 60 minutes.")
+                    return
+                await asyncio.to_thread(
+                    lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.expiry_minutes": mins}}, upsert=True)
+                )
+                log_admin_change(uid, "set_expiry_minutes", f"{mins}m")
+                admin_states.pop(uid, None)
+                await open_instant_upi_panel(update, context)
+                return
+
+            if field == "minmax":
+                parts = raw_text.split()
+                if len(parts) != 2:
+                    await msg.reply_text("⚠️ Send two numbers: e.g. <code>1 50000</code>", parse_mode="HTML")
+                    return
+                try:
+                    mn, mx = float(parts[0]), float(parts[1])
+                    if mn <= 0 or mx < mn:
+                        raise ValueError()
+                except ValueError:
+                    await msg.reply_text("⚠️ Invalid min/max amounts.")
+                    return
+                await asyncio.to_thread(
+                    lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.min_amount": mn, "panel.max_amount": mx}}, upsert=True)
+                )
+                log_admin_change(uid, "set_minmax", f"{mn}..{mx}")
+                admin_states.pop(uid, None)
+                await open_instant_upi_panel(update, context)
+                return
+
+        if st.startswith("UPI_SET_TEXT:"):
+            t_key = st.split(":", 1)[1]
+            await asyncio.to_thread(
+                lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {f"texts.{t_key}": raw_text}}, upsert=True)
+            )
+            log_admin_change(uid, "set_upi_text", t_key)
+            admin_states.pop(uid, None)
+            await open_instant_upi_panel(update, context)
+            return
 
     # 1. Admin single-file or batch creation takes priority
     if is_admin(uid):
@@ -880,10 +1724,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} ({html.escape(title)}) added to Batch.", parse_mode="HTML")
             return
 
-    # 2. User TXN ID / Screenshot payment proof flow
-    raw_text = (msg.text or "").strip()
-    has_photo = bool(msg.photo)
-
+    # 2. User TXN ID / Screenshot payment proof flow (manual mode)
     order_id = user_txn_states.get(uid)
     order = None
     if order_id:
@@ -978,86 +1819,40 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # ----------------- ADMIN COMMANDS (STRICTLY ADMIN_ID ONLY) -----------------
-async def run_admin_gateway_test(admin_uid: int, context: ContextTypes.DEFAULT_TYPE, amount: int = 10, edit_msg=None):
-    test_order_id = f"TEST_{uuid.uuid4().hex[:8].upper()}"
-    await asyncio.to_thread(
-        pending_payments_col.insert_one,
-        {
-            "_id": test_order_id,
-            "user_id": admin_uid,
-            "user_tag": "Admin Test",
-            "username": "",
-            "item_id": "TEST_ITEM",
-            "item_type": "test",
-            "amount": amount,
-            "mode": "gateway",
-            "status": "pending",
-            "created_at": time.time()
-        }
-    )
-    gw_info = await create_gateway_payment(test_order_id, amount, "Admin Gateway Test")
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Simulate Paid", callback_data=f"test_gw_pay:{test_order_id}"),
-            InlineKeyboardButton("🔄 Check Test Status", callback_data=f"test_gw_chk:{test_order_id}")
-        ],
-        [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
-    ])
-    text = (
-        f"🧪 <b>Admin Automatic Gateway Test</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔑 <b>API Key:</b> <code>{html.escape(mask_api_key(get_pay_api_key()))}</code>\n"
-        f"📲 <b>UPI ID:</b> <code>{html.escape(get_upi_id())}</code>\n"
-        f"💰 <b>Test Amount:</b> ₹{amount}\n"
-        f"🆔 <b>Test Order:</b> <code>{html.escape(test_order_id)}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"यहाँ से आप QR और status check flow टेस्ट कर सकते हैं।"
-    )
-    if edit_msg:
-        try:
-            if edit_msg.photo:
-                await edit_msg.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-            else:
-                await edit_msg.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-            return
-        except Exception:
-            pass
-
-    if gw_info["qr_buf"]:
-        await context.bot.send_photo(chat_id=admin_uid, photo=gw_info["qr_buf"], caption=text, reply_markup=kb, parse_mode="HTML")
-    else:
-        await context.bot.send_message(chat_id=admin_uid, text=text, reply_markup=kb, parse_mode="HTML")
-
-async def test_pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def instant_upi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    amt = 10
-    if context.args:
-        try:
-            parsed = int(float(context.args[0].strip()))
-            if parsed > 0:
-                amt = parsed
-        except ValueError:
-            pass
-    await run_admin_gateway_test(update.effective_user.id, context, amount=amt)
+    await open_instant_upi_panel(update, context)
 
-async def set_api_key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def set_default_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
     if not context.args:
         await update.message.reply_text(
-            f"⚠️ Use: <code>/setapikey &lt;your_api_key&gt;</code>\nCurrent: <code>{html.escape(mask_api_key(get_pay_api_key()))}</code>",
+            "⚠️ Use: <code>/setdefaultprice &lt;rupees&gt;</code> या <code>/setdefaultprice off</code>",
             parse_mode="HTML"
         )
         return
-    key_val = " ".join(context.args).strip()
+    raw = context.args[0].strip().lower()
+    if raw in ("off", "none", "0"):
+        await asyncio.to_thread(
+            lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.default_price": None}}, upsert=True)
+        )
+        log_admin_change(update.effective_user.id, "set_default_price", "off")
+        await update.message.reply_text("✅ Default price cleared (only per-item <code>/setprice</code> applies).", parse_mode="HTML")
+        return
+    try:
+        val = float(raw)
+        if val <= 0:
+            raise ValueError()
+    except ValueError:
+        await update.message.reply_text("⚠️ Enter a valid positive price or <code>off</code>.", parse_mode="HTML")
+        return
     await asyncio.to_thread(
-        lambda: settings_col.update_one({"_id": "pay_api_key"}, {"$set": {"api_key": key_val}}, upsert=True)
+        lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.default_price": val}}, upsert=True)
     )
-    await update.message.reply_text(
-        f"✅ <b>Gateway API Key Saved!</b> (<code>{html.escape(mask_api_key(key_val))}</code>)",
-        parse_mode="HTML"
-    )
+    log_admin_change(update.effective_user.id, "set_default_price", str(val))
+    await update.message.reply_text(f"✅ Default fallback price set to <code>{fmt_money(val)}</code>.", parse_mode="HTML")
 
 async def set_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -1165,16 +1960,16 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         f"🛠 <b>Admin Commands Guide:</b>\n\n"
+        f"/instantupi - Open Settings &gt; Instant UPI panel\n"
         f"/allow &lt;@username | txn_id | user_id&gt; - Allow user &amp; send file\n"
         f"/stats - Total users, files &amp; batches\n"
         f"/genlink - Reply to file/message to get single link\n"
         f"/batch - Start/finish multi-file batch link\n"
-        f"/setprice &lt;id&gt; &lt;rupees&gt; - Set price manually\n"
+        f"/setprice &lt;id&gt; &lt;rupees&gt; - Set price per item\n"
+        f"/setdefaultprice &lt;rupees|off&gt; - Optional fallback price\n"
         f"/setmode &lt;id&gt; ads|paid|default - Per-link mode\n"
         f"/togglepay - ON/OFF Paid mode (<code>{get_pay_enabled()}</code>)\n"
         f"/setpaymode manual|gateway - Switch mode (<code>{html.escape(get_pay_mode())}</code>)\n"
-        f"/setapikey &lt;key&gt; - Set gateway API key (<code>{html.escape(mask_api_key(get_pay_api_key()))}</code>)\n"
-        f"/testpay [amount] - Admin-only automatic gateway test\n"
         f"/setupi &lt;upi_id&gt; - Set UPI ID (<code>{html.escape(get_upi_id())}</code>)\n"
         f"/setqr - Reply to QR photo to save QR\n"
         f"/togglead - ON/OFF Ad mode (<code>{get_ad_status()}</code>)\n"
@@ -1206,9 +2001,11 @@ async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     item_id = context.args[0].strip()
     try:
-        amount = int(float(context.args[1].strip()))
+        amount = float(context.args[1].strip())
         if amount <= 0:
             raise ValueError()
+        if amount.is_integer():
+            amount = int(amount)
     except ValueError:
         await update.message.reply_text("⚠️ कृपया सही positive number में price डालें।")
         return
@@ -1407,14 +2204,15 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    u_cnt, f_cnt, b_cnt, p_cnt = await asyncio.gather(
+    u_cnt, f_cnt, b_cnt, p_cnt, upi_cnt = await asyncio.gather(
         asyncio.to_thread(users_col.count_documents, {}),
         asyncio.to_thread(files_col.count_documents, {}),
         asyncio.to_thread(batch_col.count_documents, {}),
-        asyncio.to_thread(paid_access_col.count_documents, {})
+        asyncio.to_thread(paid_access_col.count_documents, {}),
+        asyncio.to_thread(upi_orders_col.count_documents, {"status": "paid"})
     )
     await update.message.reply_text(
-        f"📊 <b>Stats:</b>\n👥 Users: {u_cnt}\n📁 Files: {f_cnt}\n📦 Batches: {b_cnt}\n💳 Paid Accesses: {p_cnt}",
+        f"📊 <b>Stats:</b>\n👥 Users: {u_cnt}\n📁 Files: {f_cnt}\n📦 Batches: {b_cnt}\n💳 Paid Accesses: {p_cnt}\n⚡ Instant UPI Paid: {upi_cnt}",
         parse_mode="HTML"
     )
 
@@ -1480,6 +2278,7 @@ def main():
 
     if app.job_queue:
         app.job_queue.run_repeating(cleanup_old_records, interval=43200, first=15)
+        app.job_queue.run_repeating(poll_open_upi_orders, interval=3, first=5)
 
     # User commands
     app.add_handler(CommandHandler("start", start))
@@ -1487,13 +2286,13 @@ def main():
 
     # Admin-only commands
     app.add_handler(CommandHandler("admin", admin_panel))
+    app.add_handler(CommandHandler("instantupi", instant_upi_cmd))
+    app.add_handler(CommandHandler("setdefaultprice", set_default_price_cmd))
     app.add_handler(CommandHandler("allow", allow_user_cmd))
     app.add_handler(CommandHandler("toggleearn", toggle_earn_cmd))
     app.add_handler(CommandHandler("togglead", toggle_ad))
     app.add_handler(CommandHandler("togglepay", toggle_pay_cmd))
     app.add_handler(CommandHandler("setpaymode", set_pay_mode_cmd))
-    app.add_handler(CommandHandler("setapikey", set_api_key_cmd))
-    app.add_handler(CommandHandler("testpay", test_pay_cmd))
     app.add_handler(CommandHandler("setmode", set_mode_cmd))
     app.add_handler(CommandHandler("setupi", set_upi_cmd))
     app.add_handler(CommandHandler("setqr", set_qr_cmd))
