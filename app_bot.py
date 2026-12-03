@@ -51,9 +51,9 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "MyFile727_bot")
 
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
-ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "").strip()
+ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
 
-# Optional fallback values (panel values always win)
+# Optional fallback values (panel values always win when non-empty)
 FALLBACK_UPI_CONFIG = {
     "gateway_url": os.environ.get("UPI_GATEWAY_URL", "https://sukiuspanelshop.vipsite.in/v1").strip(),
     "api_key": ENV_PAY_API_KEY,
@@ -183,7 +183,7 @@ def get_upi_config_doc() -> dict:
 def get_effective_upi_setting(key: str):
     doc = get_upi_config_doc()
     panel = doc.get("panel") or {}
-    if key in panel and panel[key] is not None and panel[key] != "":
+    if key in panel and panel[key] is not None and str(panel[key]).strip() != "":
         return panel[key], "panel"
     return FALLBACK_UPI_CONFIG.get(key), "file"
 
@@ -279,7 +279,6 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
         )
         data = resp.json() if resp.content else {}
         if isinstance(data, dict) and isinstance(data.get("data"), dict) and not data.get("status"):
-            # Unwrap nested data object if gateway wraps response in {"data": {...}}
             merged = dict(data["data"])
             for k, v in data.items():
                 if k != "data" and k not in merged:
@@ -588,7 +587,6 @@ def _extract_qr_photo_from_gw(gw_data: dict):
         except Exception:
             pass
 
-    # Fallback: generate QR image locally if qrcode package is available and UPI URI/intent exists
     upi_uri = (
         gw_data.get("upi_intent")
         or gw_data.get("upi_uri")
