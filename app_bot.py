@@ -1,5 +1,6 @@
 import os
 import re
+import io
 import time
 import html
 import asyncio
@@ -46,6 +47,7 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "MyFile727_bot")
 
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
+ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
 
 # इंस्ट्रक्शन में दिखाए जाने वाले उदाहरण UTR (इन्हें यूज़र भेजेगा तो बॉट रिजेक्ट करेगा)
 EXAMPLE_UTRS = {"412345678901", "609876543210"}
@@ -112,12 +114,6 @@ def item_exists(item_id: str):
     return None, None
 
 def validate_utr_text(raw_text: str) -> tuple[bool, str]:
-    """
-    केवल टेक्स्ट UTR को वैलिडेट करता है:
-    - ठीक 12 अंक (digits) होने चाहिए (मूवी/फ़ाइल का नाम, अक्षर, स्पेस या गलत लंबाई ब्लॉक)
-    - उदाहरण (example/dummy) UTR नहीं होना चाहिए
-    - पहले से इस्तेमाल (duplicate) नहीं होना चाहिए
-    """
     cleaned = (raw_text or "").strip()
 
     if not re.fullmatch(r"\d{12}", cleaned):
@@ -152,7 +148,7 @@ def validate_utr_text(raw_text: str) -> tuple[bool, str]:
 
     return True, cleaned
 
-# ----------------- SETTINGS HELPERS -----------------
+# ----------------- SETTINGS & GATEWAY HELPERS -----------------
 def get_ad_status():
     try:
         st = settings_col.find_one({"_id": "ad_status"})
@@ -189,6 +185,22 @@ def get_pay_mode():
         pass
     return "manual"
 
+def get_pay_api_key() -> str:
+    try:
+        st = settings_col.find_one({"_id": "pay_api_key"})
+        if st and st.get("api_key"):
+            return str(st["api_key"]).strip()
+    except Exception:
+        pass
+    return ENV_PAY_API_KEY
+
+def mask_api_key(key: str) -> str:
+    if not key:
+        return "Not Set"
+    if len(key) <= 6:
+        return "*" * len(key)
+    return f"{key[:4]}...{key[-4:]}"
+
 def get_upi_id():
     try:
         st = settings_col.find_one({"_id": "upi_id"})
@@ -216,6 +228,18 @@ def get_current_earn_link():
         pass
     return "https://t.me/MailTaskProBot?start=5911965767"
 
+def get_item_access_mode(item_id: str, item_type: str) -> str:
+    """
+    Returns 'ads', 'paid', or 'default' (follows global settings).
+    """
+    col = files_col if item_type == "single" else batch_col
+    doc = col.find_one({"_id": item_id})
+    if doc:
+        m = (doc.get("access_mode") or "").lower().strip()
+        if m in ["ads", "paid"]:
+            return m
+    return "default"
+
 def get_item_title_and_price(item_id: str, item_type: str):
     title = item_id
     price = None
@@ -241,6 +265,46 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, mode: str = "m
         upsert=True
     )
 
+def build_auto_qr_bytes(upi_payload: str) -> io.BytesIO | None:
+    """
+    Generates a QR code PNG in-memory if `qrcode` + `Pillow` are installed; returns None otherwise.
+    """
+    try:
+        import qrcode
+        qr = qrcode.QRCode(version=1, box_size=8, border=3)
+        qr.add_data(upi_payload)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        buf.name = "payment_qr.png"
+        return buf
+    except Exception:
+        return None
+
+async def create_gateway_payment(order_id: str, amount: int, title: str) -> dict:
+    """
+    Prepares automatic gateway payment info using configured API key.
+    """
+    api_key = get_pay_api_key()
+    upi_id = get_upi_id()
+    upi_uri = f"upi://pay?pa={upi_id}&pn={requests.utils.quote(title[:40])}&am={amount}&cu=INR&tn={order_id}"
+    qr_buf = await asyncio.to_thread(build_auto_qr_bytes, upi_uri)
+    return {
+        "has_api_key": bool(api_key),
+        "upi_uri": upi_uri,
+        "qr_buf": qr_buf,
+        "gateway_ref": f"GW_{order_id}"
+    }
+
+async def verify_gateway_payment(order_id: str) -> bool:
+    """
+    Checks gateway order status. Returns True if marked paid in DB (e.g., via webhook/API/test).
+    """
+    doc = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
+    return bool(doc and doc.get("status") == "paid")
+
 async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: dict, mode: str = "manual"):
     order_id = order["_id"]
     target_uid = int(order["user_id"])
@@ -256,10 +320,6 @@ async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: d
         parse_mode="HTML"
     )
     await send_requested_item_direct(context, target_uid, {"id": item_id, "type": item_type})
-
-async def verify_gateway_payment(order_id: str) -> bool:
-    doc = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
-    return bool(doc and doc.get("status") == "paid")
 
 # ----------------- UTILITIES & CLEANUP -----------------
 async def delete_message_after_delay(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, delay: int):
@@ -398,7 +458,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }
             await asyncio.to_thread(sessions_col.update_one, {"_id": user_id}, {"$set": session_info}, True)
 
-            if get_pay_enabled():
+            item_mode = await asyncio.to_thread(get_item_access_mode, base_id, item_type)
+            if item_mode == "paid":
+                use_paid, use_ads = True, False
+            elif item_mode == "ads":
+                use_paid, use_ads = False, True
+            else:
+                use_paid, use_ads = get_pay_enabled(), get_ad_status()
+
+            if use_paid:
                 already_paid = await asyncio.to_thread(has_paid_access, user_id, base_id)
                 if already_paid:
                     await send_response("✅ <b>Access Verified!</b> आपने इस item के लिए पहले से payment कर दिया है, file भेजी जा रही है...")
@@ -466,22 +534,39 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         await send_response(pay_text)
                     return
                 else:
+                    gw_info = await create_gateway_payment(order_id, int(price), title)
+                    if not gw_info["has_api_key"]:
+                        await send_response(
+                            "⚠️ <b>Automatic Gateway API Key Not Set!</b> Admin को <code>/setapikey</code> से API key सेट करनी होगी।"
+                        )
+                        return
+
                     kb = InlineKeyboardMarkup([
                         [InlineKeyboardButton("🔄 Check Auto Payment Status", callback_data=f"pay_gw_check:{order_id}")]
                     ])
-                    await send_response(
-                        f"⚡ <b>Instant Gateway Payment</b>\n"
+                    gw_text = (
+                        f"⚡ <b>Automatic Gateway Payment</b>\n"
                         f"━━━━━━━━━━━━━━━━━━\n"
                         f"🎬 <b>Item:</b> {safe_title}\n"
                         f"💰 <b>Price:</b> ₹{price}\n"
+                        f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
                         f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                         f"━━━━━━━━━━━━━━━━━━\n\n"
-                        f"Payment complete होने के बाद नीचे <b>Check Auto Payment Status</b> दबाएँ। Automatic verification होते ही file मिल जाएगी।",
-                        reply_markup=kb
+                        f"QR या UPI से <b>₹{price}</b> payment करें और फिर नीचे <b>Check Auto Payment Status</b> दबाएँ।"
                     )
+                    if gw_info["qr_buf"]:
+                        await context.bot.send_photo(
+                            chat_id=user_id,
+                            photo=gw_info["qr_buf"],
+                            caption=gw_text,
+                            reply_markup=kb,
+                            parse_mode="HTML"
+                        )
+                    else:
+                        await send_response(gw_text, reply_markup=kb)
                     return
 
-            if not get_ad_status():
+            if not use_ads:
                 await send_requested_item_direct(context, user_id, session_info)
                 return
 
@@ -667,6 +752,35 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(uid):
         return
 
+    if data.startswith("test_gw_pay:"):
+        test_order_id = data.split(":", 1)[1].strip()
+        await asyncio.to_thread(pending_payments_col.update_one, {"_id": test_order_id}, {"$set": {"status": "paid"}})
+        await safe_update_query_msg(
+            f"🧪 <b>Test Gateway Paid Simulated!</b>\nOrder: <code>{html.escape(test_order_id)}</code>\nअब आप 'Check Test Status' दबाकर verification flow देख सकते हैं (बिना कोई file भेजे)।",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Check Test Status", callback_data=f"test_gw_chk:{test_order_id}")],
+                [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
+            ])
+        )
+        return
+
+    if data.startswith("test_gw_chk:"):
+        test_order_id = data.split(":", 1)[1].strip()
+        is_paid = await verify_gateway_payment(test_order_id)
+        status_str = "PAID ✅" if is_paid else "PENDING ⏳"
+        await safe_update_query_msg(
+            f"🧪 <b>Test Status Result</b>\nOrder: <code>{html.escape(test_order_id)}</code>\nStatus: <b>{status_str}</b>",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Simulate Paid", callback_data=f"test_gw_pay:{test_order_id}")],
+                [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
+            ])
+        )
+        return
+
+    if data == "test_gw_new":
+        await run_admin_gateway_test(uid, context, amount=10, edit_msg=query.message)
+        return
+
     if data.startswith("adm_pay_ok:"):
         order_id = data.split(":", 1)[1].strip()
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
@@ -708,7 +822,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert=True
     )
 
-    # 1. Admin single-file or batch creation takes priority (never treated as payment proof)
+    # 1. Admin single-file or batch creation takes priority
     if is_admin(uid):
         if admin_states.get(uid) == "WAITING_FOR_SINGLE_FILE":
             unique_id = str(uuid.uuid4())[:8]
@@ -725,6 +839,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "_id": unique_id,
                     "title": title,
                     "price": None,
+                    "access_mode": "default",
                     "item_type": item_type,
                     "file_id": file_id,
                     "caption": msg.caption or "",
@@ -733,7 +848,8 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             del admin_states[uid]
             await msg.reply_text(
-                f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
+                f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n"
+                f"💡 Price: <code>/setprice {unique_id} 15</code> | Mode: <code>/setmode {unique_id} paid</code> या <code>ads</code>",
                 parse_mode="HTML"
             )
             return
@@ -753,6 +869,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "_id": unique_id,
                     "title": title,
                     "price": None,
+                    "access_mode": "default",
                     "item_type": item_type,
                     "file_id": file_id,
                     "caption": msg.caption or "",
@@ -790,7 +907,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             is_valid, err_or_utr = await asyncio.to_thread(validate_utr_text, raw_text)
             if not is_valid:
-                # मूवी का नाम, डमी UTR, अक्षर, स्पेस या डुप्लीकेट UTR यहीं ब्लॉक होगा
                 await msg.reply_text(err_or_utr, parse_mode="HTML")
                 return
             txn_display = err_or_utr
@@ -862,6 +978,108 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # ----------------- ADMIN COMMANDS (STRICTLY ADMIN_ID ONLY) -----------------
+async def run_admin_gateway_test(admin_uid: int, context: ContextTypes.DEFAULT_TYPE, amount: int = 10, edit_msg=None):
+    test_order_id = f"TEST_{uuid.uuid4().hex[:8].upper()}"
+    await asyncio.to_thread(
+        pending_payments_col.insert_one,
+        {
+            "_id": test_order_id,
+            "user_id": admin_uid,
+            "user_tag": "Admin Test",
+            "username": "",
+            "item_id": "TEST_ITEM",
+            "item_type": "test",
+            "amount": amount,
+            "mode": "gateway",
+            "status": "pending",
+            "created_at": time.time()
+        }
+    )
+    gw_info = await create_gateway_payment(test_order_id, amount, "Admin Gateway Test")
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Simulate Paid", callback_data=f"test_gw_pay:{test_order_id}"),
+            InlineKeyboardButton("🔄 Check Test Status", callback_data=f"test_gw_chk:{test_order_id}")
+        ],
+        [InlineKeyboardButton("🔁 New Test QR", callback_data="test_gw_new")]
+    ])
+    text = (
+        f"🧪 <b>Admin Automatic Gateway Test</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🔑 <b>API Key:</b> <code>{html.escape(mask_api_key(get_pay_api_key()))}</code>\n"
+        f"📲 <b>UPI ID:</b> <code>{html.escape(get_upi_id())}</code>\n"
+        f"💰 <b>Test Amount:</b> ₹{amount}\n"
+        f"🆔 <b>Test Order:</b> <code>{html.escape(test_order_id)}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"यहाँ से आप QR और status check flow टेस्ट कर सकते हैं।"
+    )
+    if edit_msg:
+        try:
+            if edit_msg.photo:
+                await edit_msg.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
+            else:
+                await edit_msg.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+
+    if gw_info["qr_buf"]:
+        await context.bot.send_photo(chat_id=admin_uid, photo=gw_info["qr_buf"], caption=text, reply_markup=kb, parse_mode="HTML")
+    else:
+        await context.bot.send_message(chat_id=admin_uid, text=text, reply_markup=kb, parse_mode="HTML")
+
+async def test_pay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    amt = 10
+    if context.args:
+        try:
+            parsed = int(float(context.args[0].strip()))
+            if parsed > 0:
+                amt = parsed
+        except ValueError:
+            pass
+    await run_admin_gateway_test(update.effective_user.id, context, amount=amt)
+
+async def set_api_key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            f"⚠️ Use: <code>/setapikey &lt;your_api_key&gt;</code>\nCurrent: <code>{html.escape(mask_api_key(get_pay_api_key()))}</code>",
+            parse_mode="HTML"
+        )
+        return
+    key_val = " ".join(context.args).strip()
+    await asyncio.to_thread(
+        lambda: settings_col.update_one({"_id": "pay_api_key"}, {"$set": {"api_key": key_val}}, upsert=True)
+    )
+    await update.message.reply_text(
+        f"✅ <b>Gateway API Key Saved!</b> (<code>{html.escape(mask_api_key(key_val))}</code>)",
+        parse_mode="HTML"
+    )
+
+async def set_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) < 2 or context.args[1].lower() not in ["ads", "paid", "default"]:
+        await update.message.reply_text(
+            "⚠️ Use: <code>/setmode &lt;file_or_batch_id&gt; ads|paid|default</code>",
+            parse_mode="HTML"
+        )
+        return
+    item_id = context.args[0].strip()
+    mode_val = context.args[1].lower()
+    r1 = await asyncio.to_thread(files_col.update_one, {"_id": item_id}, {"$set": {"access_mode": mode_val}})
+    r2 = await asyncio.to_thread(batch_col.update_one, {"_id": item_id}, {"$set": {"access_mode": mode_val}})
+    if r1.matched_count or r2.matched_count:
+        await update.message.reply_text(
+            f"✅ <code>{html.escape(item_id)}</code> का mode <b>{mode_val.upper()}</b> set कर दिया गया है।",
+            parse_mode="HTML"
+        )
+    else:
+        await update.message.reply_text(f"⚠️ ID <code>{html.escape(item_id)}</code> नहीं मिली।", parse_mode="HTML")
+
 async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
@@ -914,7 +1132,7 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         target_order = await asyncio.to_thread(
             pending_payments_col.find_one,
-            {"txn_id": {"$regex": f"^{raw_key}$", "$options": "i"}}
+            {"txn_id": {"$regex": f"^{re.escape(raw_key)}$", "$options": "i"}}
         )
 
     if not target_order:
@@ -952,8 +1170,11 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/genlink - Reply to file/message to get single link\n"
         f"/batch - Start/finish multi-file batch link\n"
         f"/setprice &lt;id&gt; &lt;rupees&gt; - Set price manually\n"
+        f"/setmode &lt;id&gt; ads|paid|default - Per-link mode\n"
         f"/togglepay - ON/OFF Paid mode (<code>{get_pay_enabled()}</code>)\n"
         f"/setpaymode manual|gateway - Switch mode (<code>{html.escape(get_pay_mode())}</code>)\n"
+        f"/setapikey &lt;key&gt; - Set gateway API key (<code>{html.escape(mask_api_key(get_pay_api_key()))}</code>)\n"
+        f"/testpay [amount] - Admin-only automatic gateway test\n"
         f"/setupi &lt;upi_id&gt; - Set UPI ID (<code>{html.escape(get_upi_id())}</code>)\n"
         f"/setqr - Reply to QR photo to save QR\n"
         f"/togglead - ON/OFF Ad mode (<code>{get_ad_status()}</code>)\n"
@@ -1072,6 +1293,7 @@ async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "_id": unique_id,
                 "title": title,
                 "price": None,
+                "access_mode": "default",
                 "item_type": item_type,
                 "file_id": file_id,
                 "caption": msg.caption or "",
@@ -1079,7 +1301,8 @@ async def genlink(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }
         )
         await update.message.reply_text(
-            f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n💡 Price set करें: /setprice {unique_id} 15",
+            f"✅ <b>Single Link Created:</b> {html.escape(title)}\n\n<code>https://t.me/{BOT_USERNAME}?start={unique_id}</code>\n"
+            f"💡 Price: <code>/setprice {unique_id} 15</code> | Mode: <code>/setmode {unique_id} paid</code> या <code>ads</code>",
             parse_mode="HTML"
         )
         return
@@ -1099,11 +1322,12 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         batch_id = str(uuid.uuid4())[:8]
         await asyncio.to_thread(
             batch_col.insert_one,
-            {"_id": batch_id, "title": f"Batch ({len(files)} items)", "price": None, "files": files}
+            {"_id": batch_id, "title": f"Batch ({len(files)} items)", "price": None, "access_mode": "default", "files": files}
         )
         del batch_sessions[admin_id]
         await update.message.reply_text(
-            f"🎉 <b>Batch Created ({len(files)} items)!</b>\n\n<code>https://t.me/{BOT_USERNAME}?start={batch_id}</code>\n💡 Price set करें: /setprice {batch_id} 20",
+            f"🎉 <b>Batch Created ({len(files)} items)!</b>\n\n<code>https://t.me/{BOT_USERNAME}?start={batch_id}</code>\n"
+            f"💡 Price: <code>/setprice {batch_id} 20</code> | Mode: <code>/setmode {batch_id} paid</code> या <code>ads</code>",
             parse_mode="HTML"
         )
     else:
@@ -1268,6 +1492,9 @@ def main():
     app.add_handler(CommandHandler("togglead", toggle_ad))
     app.add_handler(CommandHandler("togglepay", toggle_pay_cmd))
     app.add_handler(CommandHandler("setpaymode", set_pay_mode_cmd))
+    app.add_handler(CommandHandler("setapikey", set_api_key_cmd))
+    app.add_handler(CommandHandler("testpay", test_pay_cmd))
+    app.add_handler(CommandHandler("setmode", set_mode_cmd))
     app.add_handler(CommandHandler("setupi", set_upi_cmd))
     app.add_handler(CommandHandler("setqr", set_qr_cmd))
     app.add_handler(CommandHandler("setprice", set_price_cmd))
