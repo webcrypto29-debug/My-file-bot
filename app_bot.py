@@ -9,6 +9,7 @@ import html
 import asyncio
 import threading
 import uuid
+from urllib.parse import parse_qs
 import certifi
 import pymongo
 import dns.resolver
@@ -53,7 +54,7 @@ MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://n2665099_db_user:sagar_sa
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5911965767"))
 ENV_PAY_API_KEY = os.environ.get("PAY_API_KEY", "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
 
-# Optional fallback values (panel values always win when non-empty)
+# Optional fallback values (panel values always win)
 FALLBACK_UPI_CONFIG = {
     "gateway_url": os.environ.get("UPI_GATEWAY_URL", "https://sukiuspanelshop.vipsite.in/v1").strip(),
     "api_key": ENV_PAY_API_KEY,
@@ -555,6 +556,32 @@ def _mark_upi_order_paid_once_sync(order_doc_id: str, gateway_order_id: str, utr
     )
     return updated is not None
 
+def _extract_upi_id_from_gw(gw_data: dict) -> str:
+    if not isinstance(gw_data, dict):
+        return ""
+    for key in ("upi_id", "vpa", "upi", "upi_vpa", "payee_vpa", "merchant_upi", "upi_address", "vpa_id"):
+        val = str(gw_data.get(key) or "").strip()
+        if "@" in val:
+            return val
+
+    intent_str = str(
+        gw_data.get("upi_intent")
+        or gw_data.get("upi_uri")
+        or gw_data.get("intent_url")
+        or gw_data.get("upi_link")
+        or gw_data.get("payment_url")
+        or ""
+    ).strip()
+    if "pa=" in intent_str:
+        try:
+            q_part = intent_str.split("?", 1)[1] if "?" in intent_str else intent_str
+            pa_val = (parse_qs(q_part).get("pa") or [""])[0].strip()
+            if "@" in pa_val:
+                return pa_val
+        except Exception:
+            pass
+    return ""
+
 def _extract_qr_photo_from_gw(gw_data: dict):
     if not isinstance(gw_data, dict):
         return None
@@ -670,7 +697,11 @@ async def start_direct_item_upi_payment(
     exact_amt = float(gw_data.get("amount") or gw_data.get("final_amount") or price_val)
     asked_amt = float(gw_data.get("base_amount") or price_val)
     expires_at_str = gw_data.get("expires_at") or fmt_ist(now + exp_sec)
-    upi_id_str = (gw_data.get("upi_id") or gw_data.get("vpa") or "").strip()
+    upi_id_str = _extract_upi_id_from_gw(gw_data)
+    if not upi_id_str:
+        fallback_upi = (get_upi_id() or "").strip()
+        if fallback_upi and fallback_upi != "yourupi@okaxis":
+            upi_id_str = fallback_upi
     pay_url_str = (gw_data.get("payment_url") or gw_data.get("pay_url") or gw_data.get("upi_intent") or "").strip()
 
     order_doc = {
@@ -705,7 +736,7 @@ async def start_direct_item_upi_payment(
         f"<blockquote>"
         f"<b>File / Batch:</b> {html.escape(title)}\n"
         f"<b>Exact Amount:</b> <code>{fmt_money(exact_amt)}</code>\n"
-        f"<b>Rule:</b> Pay exact amount, including paise{upi_line}{link_line}\n"
+        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}\n"
         f"<b>Expires:</b> {html.escape(str(expires_at_str))}"
         f"</blockquote>\n"
         f"<i>{html.escape(hint_txt)}</i>"
@@ -1169,8 +1200,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
 
                 mode = get_pay_mode()
-                api_key_val, _ = get_effective_upi_setting("api_key")
-                if mode == "gateway" or api_key_val:
+                if mode == "gateway":
                     await start_direct_item_upi_payment(
                         update, context, user, base_id, item_type, title, float(price), send_response
                     )
