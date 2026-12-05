@@ -1098,10 +1098,8 @@ async def open_instant_upi_panel(update: Update, context: ContextTypes.DEFAULT_T
     uid = update.effective_user.id
     if not is_admin(uid):
         return
-    # These builders read MongoDB synchronously; keep that work off the bot event loop.
-    txt, kb = await asyncio.to_thread(
-        lambda: (_build_instant_upi_menu_text(), _build_instant_upi_menu_kb())
-    )
+    txt = _build_instant_upi_menu_text()
+    kb = _build_instant_upi_menu_kb()
     if edit_msg:
         try:
             await edit_msg.edit_text(text=txt, reply_markup=kb, parse_mode="HTML")
@@ -1514,10 +1512,15 @@ async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
 # ----------------- CALLBACK HANDLER -----------------
-async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
         return
+
+    try:
+        await query.answer(cache_time=0)
+    except Exception:
+        pass
 
     data = query.data
     uid = query.from_user.id
@@ -1650,12 +1653,12 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if data == "upi_cfg:toggle":
-        cur, _ = await asyncio.to_thread(get_effective_upi_setting, "enabled")
+        cur, _ = get_effective_upi_setting("enabled")
         new_val = not bool(cur)
         await asyncio.to_thread(
             lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel.enabled": new_val}}, upsert=True)
         )
-        await asyncio.to_thread(log_admin_change, uid, "toggle_payments", f"enabled={new_val}")
+        log_admin_change(uid, "toggle_payments", f"enabled={new_val}")
         await open_instant_upi_panel(update, context, edit_msg=query.message)
         return
 
@@ -1663,7 +1666,7 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         await asyncio.to_thread(
             lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {"panel": {}}}, upsert=True)
         )
-        await asyncio.to_thread(log_admin_change, uid, "reset_to_file_values", "cleared panel overrides")
+        log_admin_change(uid, "reset_to_file_values", "cleared panel overrides")
         await open_instant_upi_panel(update, context, edit_msg=query.message)
         return
 
@@ -1731,7 +1734,7 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
             await asyncio.to_thread(
                 lambda: upi_settings_col.update_one({"_id": "config"}, {"$set": {f"texts.{t_key}": DEFAULT_UPI_TEXTS[t_key]}}, upsert=True)
             )
-            await asyncio.to_thread(log_admin_change, uid, "reset_upi_text", t_key)
+            log_admin_change(uid, "reset_upi_text", t_key)
         texts = await asyncio.to_thread(get_upi_texts)
         txt = (
             f"✏️ <b>Edit Instant UPI Texts</b>\\n{hr_line()}\\n"
@@ -1816,38 +1819,6 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
         await safe_update_query_msg(rej_text)
         return
-
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Acknowledge taps immediately, then run the action with visible error handling."""
-    query = update.callback_query
-    if query is None:
-        return
-
-    # Telegram shows a spinner until this acknowledgement reaches its servers.
-    try:
-        await asyncio.wait_for(query.answer(cache_time=0), timeout=5.0)
-    except Exception as exc:
-        print(f"Callback acknowledgement warning: {type(exc).__name__}: {exc}")
-
-    try:
-        await _callback_handler_impl(update, context)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        print(f"Callback handler error [{getattr(query, 'data', '')}]: {type(exc).__name__}: {exc}")
-        try:
-            if query.message:
-                await query.message.reply_text(
-                    "⚠️ इस बटन को प्रोसेस करते समय समस्या आई। कृपया दोबारा कोशिश करें।"
-                )
-            else:
-                await context.bot.send_message(
-                    chat_id=query.from_user.id,
-                    text="⚠️ इस बटन को प्रोसेस करते समय समस्या आई। कृपया दोबारा कोशिश करें।"
-                )
-        except Exception as notify_exc:
-            print(f"Callback error notification failed: {notify_exc}")
-
 
 # ----------------- MESSAGE HANDLER -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2659,16 +2630,7 @@ def main():
             except asyncio.CancelledError:
                 pass
 
-    app = (
-        ApplicationBuilder()
-        .token(TOKEN)
-        .concurrent_updates(8)
-        .connection_pool_size(32)
-        .pool_timeout(10)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
+    app = ApplicationBuilder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
 
     # User commands
     app.add_handler(CommandHandler("start", start))
