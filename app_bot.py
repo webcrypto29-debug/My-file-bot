@@ -9,6 +9,7 @@ import html
 import asyncio
 import threading
 import uuid
+import json
 from urllib.parse import parse_qs
 import certifi
 import pymongo
@@ -104,7 +105,7 @@ FALLBACK_UPI_CONFIG = {
 
 DEFAULT_UPI_TEXTS = {
     "payment_text": (
-        "Pay within {expiry_minutes} minutes. Open any UPI app, scan the QR or pay to UPI ID, and send the exact amount."
+        "Pay within {expiry_minutes} minutes. Open any UPI app, scan the QR, and send the exact amount."
     ),
     "success_text": (
         "Payment verified. Your file(s) are being delivered automatically."
@@ -128,7 +129,6 @@ DELETE_TIME_SECONDS = 86400        # 24 Hours auto-delete for delivered files
 CLEANUP_AGE_SECONDS = 3 * 86400    # 3 Days cleanup for old logs/history/pending orders
 
 # ----------------- DATABASE SETUP -----------------
-
 mongo_client = pymongo.MongoClient(
     MONGO_URI,
     tls=True,
@@ -278,10 +278,17 @@ async def notify_admin_item_delivered(
     item_title: str,
     amount_paid,
     utr: str = "",
+    delivered_ok: bool = True,
+    err_detail: str = "",
 ):
     utr_line = f"\n<b>UTR:</b> <code>{html.escape(str(utr))}</code>" if utr else ""
+    status_line = (
+        "<i>Delivered automatically after payment confirmation.</i>"
+        if delivered_ok
+        else f"<b>⚠️ Delivery Failed:</b> <code>{html.escape(err_detail or 'Unknown error')}</code>"
+    )
     txt = (
-        f"📩 <b>File Delivered (Auto-Verified)</b>\n"
+        f"{'📩' if delivered_ok else '⚠️'} <b>File Delivery {'Success' if delivered_ok else 'Failed'}</b>\n"
         f"{hr_line()}\n"
         f"<blockquote>"
         f"<b>File / Batch:</b> {html.escape(item_title)}\n"
@@ -290,7 +297,7 @@ async def notify_admin_item_delivered(
         f"<b>Amount:</b> <code>{fmt_money(amount_paid)}</code>{utr_line}\n"
         f"<b>Time:</b> {html.escape(fmt_ist())}"
         f"</blockquote>\n"
-        f"<i>Delivered automatically after payment confirmation.</i>"
+        f"{status_line}"
     )
     try:
         await context.bot.send_message(chat_id=ADMIN_ID, text=txt, parse_mode="HTML")
@@ -319,7 +326,7 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
             headers=_api_headers(api_key),
             json=json_payload,
             params=params,
-            timeout=(4, 8)
+            timeout=(3, 5)
         )
         data = resp.json() if resp.content else {}
         if not isinstance(data, dict):
@@ -618,12 +625,16 @@ async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: d
         return
     await asyncio.to_thread(grant_paid_access, target_uid, item_id, item_type, mode)
 
-    await context.bot.send_message(
-        chat_id=target_uid,
-        text="✅ <b>Payment Approved!</b> आपकी file भेजी जा रही है। अगली बार /myfiles या link से बिना payment के दोबारा मँगवा सकते हैं।",
-        parse_mode="HTML"
-    )
-    await send_requested_item_direct(context, target_uid, {"id": item_id, "type": item_type})
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text="✅ <b>Payment Approved!</b> आपकी file भेजी जा रही है। अगली बार /myfiles या link से बिना payment के दोबारा मँगवा सकते हैं।",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        print(f"Notify user approval error: {e}")
+
+    ok, err_reason = await send_requested_item_direct(context, target_uid, {"id": item_id, "type": item_type})
     title, price = await asyncio.to_thread(get_item_title_and_price, item_id, item_type)
     await notify_admin_item_delivered(
         context,
@@ -634,6 +645,8 @@ async def approve_order_and_deliver(context: ContextTypes.DEFAULT_TYPE, order: d
         title,
         order.get("amount") if order.get("amount") is not None else (price or 0),
         order.get("txn_id") or mode,
+        delivered_ok=ok,
+        err_detail=err_reason,
     )
 
 # ----------------- DIRECT ITEM INSTANT UPI ORDER ENGINE -----------------
@@ -653,6 +666,8 @@ def _mark_upi_order_paid_once_sync(order_doc_id: str, gateway_order_id: str, utr
     return updated is not None
 
 def _extract_upi_id_from_gw(gw_data: dict) -> str:
+    if not is_upi_id_visible_now():
+        return ""
     if not isinstance(gw_data, dict):
         return ""
     for key in ("upi_id", "vpa", "upi", "upi_vpa", "payee_vpa", "merchant_upi", "upi_address", "vpa_id"):
@@ -686,7 +701,7 @@ def _extract_qr_photo_from_gw(gw_data: dict):
         qr_url = (gw_data.get(key) or "").strip()
         if qr_url.startswith("http://") or qr_url.startswith("https://"):
             try:
-                r = requests.get(qr_url, timeout=8)
+                r = requests.get(qr_url, timeout=(3, 5))
                 if r.status_code == 200 and r.content:
                     buf = io.BytesIO(r.content)
                     buf.name = "upi_qr.png"
@@ -795,11 +810,8 @@ async def start_direct_item_upi_payment(
     exact_amt = float(gw_data.get("amount") or gw_data.get("final_amount") or price_val)
     asked_amt = float(gw_data.get("base_amount") or price_val)
     expires_at_str = gw_data.get("expires_at") or fmt_ist(now + exp_sec)
-    upi_id_str = _extract_upi_id_from_gw(gw_data)
-    if not upi_id_str:
-        fallback_upi = (get_upi_id() or "").strip()
-        if fallback_upi and fallback_upi != "yourupi@okaxis":
-            upi_id_str = fallback_upi
+    upi_allowed_now = is_upi_id_visible_now()
+    upi_id_str = _extract_upi_id_from_gw(gw_data) if upi_allowed_now else ""
     pay_url_str = (gw_data.get("payment_url") or gw_data.get("pay_url") or gw_data.get("upi_intent") or "").strip()
 
     order_doc = {
@@ -826,21 +838,21 @@ async def start_direct_item_upi_payment(
     exp_mins_display = max(2, min(60, exp_sec // 60))
     hint_txt = texts["payment_text"].replace("{expiry_minutes}", str(exp_mins_display))
 
-    upi_allowed_now = is_upi_id_visible_now()
     if upi_allowed_now and upi_id_str:
         upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>"
-    elif not upi_allowed_now:
-        upi_line = "\n<b>UPI ID:</b> <i>12:00 AM – 2:00 PM (IST) के बीच UPI ID उपलब्ध नहीं है। / Not available between 12:00 AM – 2:00 PM IST.</i>"
+        utr_rule = (
+            "\n⚠️ <b>नियम (Hindi):</b> यदि आप <b>UPI ID</b> से पेमेंट करते हैं, तो आपको <b>12-अंकों का UTR नंबर</b> भेजना होगा। "
+            "QR से ऑटो-पेमेंट होने पर यह अपने आप वेरीफाई हो जाएगा।"
+            "\n⚠️ <b>Rule (English):</b> If paying via <b>UPI ID</b>, send the <b>12-digit UTR number</b>. "
+            "QR payments verify automatically."
+        )
     else:
         upi_line = ""
+        utr_rule = (
+            "\n✅ <b>Auto QR Mode (12:00 AM – 2:00 PM IST):</b> UPI ID इस समय बंद है। कृपया <b>QR कोड स्कैन करके</b> ठीक राशि पे करें—पेमेंट अपने आप वेरीफाई हो जाएगी।"
+        )
 
     link_line = f"\n<b>Pay Link:</b> <code>{html.escape(pay_url_str)}</code>" if pay_url_str.startswith("http") else ""
-    bilingual_utr_rule = (
-        "\n⚠️ <b>नियम (Hindi):</b> यदि आप <b>UPI ID</b> से पेमेंट करते हैं, तो आपको <b>12-अंकों का UTR नंबर या Transaction ID</b> भेजनी होगी। "
-        "बिना UTR/Transaction ID भेजे पेमेंट वेरीफाई नहीं होगी और फ़ाइल नहीं मिलेगी।"
-        "\n⚠️ <b>Rule (English):</b> If you pay via <b>UPI ID</b>, you must send the <b>12-digit UTR number or Transaction ID</b>. "
-        "Without sending the UTR/Transaction ID, payment cannot be verified and the file will not be delivered."
-    )
 
     caption = (
         f"💳 <b>Instant UPI Payment</b>\n"
@@ -848,7 +860,7 @@ async def start_direct_item_upi_payment(
         f"<blockquote>"
         f"<b>File / Batch:</b> {html.escape(title)}\n"
         f"<b>Exact Amount:</b> <code>{fmt_money(exact_amt)}</code>\n"
-        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}{bilingual_utr_rule}\n"
+        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}{utr_rule}\n"
         f"<b>Expires:</b> {html.escape(str(expires_at_str))}"
         f"</blockquote>\n"
         f"<i>{html.escape(hint_txt)}</i>"
@@ -939,9 +951,12 @@ async def finalize_upi_order_paid(context: ContextTypes.DEFAULT_TYPE, order: dic
         f"</blockquote>\n"
         f"<i>{html.escape(texts['success_text'])}</i>"
     )
-    await context.bot.send_message(chat_id=uid, text=success_msg, parse_mode="HTML")
+    try:
+        await context.bot.send_message(chat_id=uid, text=success_msg, parse_mode="HTML")
+    except Exception as e:
+        print(f"Send success msg error: {e}")
 
-    await send_requested_item_direct(context, uid, {"id": item_id, "type": item_type})
+    ok, err_reason = await send_requested_item_direct(context, uid, {"id": item_id, "type": item_type})
     await notify_admin_item_delivered(
         context,
         order.get("user_tag") or f"User {uid}",
@@ -951,6 +966,8 @@ async def finalize_upi_order_paid(context: ContextTypes.DEFAULT_TYPE, order: dic
         item_title,
         paid_amt,
         str(utr),
+        delivered_ok=ok,
+        err_detail=err_reason,
     )
 
 async def finalize_upi_order_expired(context: ContextTypes.DEFAULT_TYPE, order: dict):
@@ -986,13 +1003,16 @@ async def finalize_upi_order_expired(context: ContextTypes.DEFAULT_TYPE, order: 
             return
         except Exception:
             pass
-    await context.bot.send_message(chat_id=uid, text=exp_text, reply_markup=kb, parse_mode="HTML")
+    try:
+        await context.bot.send_message(chat_id=uid, text=exp_text, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        pass
 
 async def poll_open_upi_orders(context: ContextTypes.DEFAULT_TYPE):
     open_orders = await asyncio.to_thread(
-        lambda: list(upi_orders_col.find({"status": "pending"}).sort("created_at", 1).limit(50))
+        lambda: list(upi_orders_col.find({"status": "pending"}).sort("created_at", 1).limit(15))
     )
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(4)
 
     async def check_one(order):
         async with semaphore:
@@ -1034,7 +1054,6 @@ async def handle_verified_webhook_event(context: ContextTypes.DEFAULT_TYPE, raw_
     ok, reason = verify_fam_webhook_signature(raw_body, timestamp_hdr, sig_hdr)
     if not ok:
         return False, reason
-    import json
     payload = json.loads(raw_body.decode("utf-8"))
     event = (payload.get("event") or "").strip()
     order_ref = payload.get("order_id") or payload.get("id")
@@ -1064,12 +1083,14 @@ def _build_instant_upi_menu_text() -> str:
     en_val, en_src = get_effective_upi_setting("enabled")
     texts = get_upi_texts()
     def_str = fmt_money(def_p) if def_p not in (None, "") else "Per-item only"
+    upi_vis_str = "Visible (2PM–12AM)" if is_upi_id_visible_now() else "Hidden (12AM–2PM)"
 
     return (
         f"⚙️ <b>Settings &gt; Instant UPI</b>\n"
         f"{hr_line()}\n"
         f"<blockquote>"
         f"<b>Status:</b> {'ON' if en_val else 'OFF'} ({en_src})\n"
+        f"<b>UPI ID Window:</b> {upi_vis_str}\n"
         f"<b>Gateway URL:</b> <code>{html.escape(str(gw_url))}</code> ({gw_src})\n"
         f"<b>API Key:</b> <code>{html.escape(mask_secret_10_4(api_key))}</code> ({key_src})\n"
         f"<b>Webhook Secret:</b> <code>{html.escape(mask_secret_10_4(wh_sec))}</code> ({wh_src})\n"
@@ -1247,11 +1268,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"User DB Error: {e}")
 
     is_callback = update.callback_query is not None
-    if is_callback:
-        try:
-            await update.callback_query.answer()
-        except Exception:
-            pass
 
     async def send_response(text, reply_markup=None, parse_mode="HTML"):
         try:
@@ -1349,7 +1365,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 order_id = f"ORD_{uuid.uuid4().hex[:10].upper()}"
                 safe_title = html.escape(title)
-                safe_upi = html.escape(await asyncio.to_thread(get_upi_id))
                 safe_order = html.escape(order_id)
 
                 await asyncio.to_thread(
@@ -1370,24 +1385,33 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 user_txn_states[user_id] = order_id
                 qr_photo_id = await asyncio.to_thread(get_qr_photo_id)
+                upi_visible = is_upi_id_visible_now()
+                raw_upi = await asyncio.to_thread(get_upi_id)
+                if upi_visible and raw_upi and raw_upi != "yourupi@okaxis":
+                    upi_block_hi = f"📲 <b>UPI ID:</b> <code>{html.escape(raw_upi)}</code>\n"
+                    upi_block_en = f"📲 <b>UPI ID:</b> <code>{html.escape(raw_upi)}</code>\n"
+                else:
+                    upi_block_hi = "📲 <b>UPI ID:</b> <i>12:00 AM – 2:00 PM (IST) के बीच UPI ID बंद रहती है। कृपया QR कोड से पे करें।</i>\n"
+                    upi_block_en = "📲 <b>UPI ID:</b> <i>Hidden between 12:00 AM – 2:00 PM IST. Please pay via QR.</i>\n"
+
                 pay_text = (
                     f"💳 <b>UPI Payment Details</b>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
                     f"🎬 <b>Item:</b> {safe_title}\n"
                     f"💰 <b>Price:</b> ₹{price}\n"
-                    f"📲 <b>UPI ID:</b> <code>{safe_upi}</code>\n"
+                    f"{upi_block_hi}"
                     f"🆔 <b>Order ID:</b> <code>{safe_order}</code>\n"
                     f"━━━━━━━━━━━━━━━━━━\n\n"
-                    f"1️⃣ ऊपर दिए गए QR या UPI ID पर ठीक <b>₹{price}</b> payment करें।\n"
+                    f"1️⃣ QR कोड पर ठीक <b>₹{price}</b> payment करें।\n"
                     f"2️⃣ Payment के बाद केवल <b>12 अंकों का UTR / TXN ID</b> भेजें या <b>Payment Screenshot</b> भेजें।\n"
                     f"3️⃣ <b>मूवी या फ़ाइल का नाम न लिखें</b> — केवल 12 अंकों का नंबर ही स्वीकार होगा।\n"
                     f"   <i>(उदाहरण के लिए: <code>412345678901</code> या <code>609876543210</code> — यह सिर्फ़ उदाहरण है, कॉपी-पेस्ट न करें।)</i>\n"
                     f"4️⃣ एक बार approve होने पर इस item के लिए दोबारा payment नहीं करना होगा।\n\n"
                     f"────────────────────\n\n"
-                    f"1. Pay exact <b>₹{price}</b> via the QR or UPI ID above.\n"
+                    f"{upi_block_en}"
+                    f"1. Pay exact <b>₹{price}</b> via the QR above.\n"
                     f"2. After payment, send <b>only the 12-digit UTR / TXN ID</b> or a <b>Payment Screenshot</b>.\n"
                     f"3. <b>Do not type movie or file names</b> — digits only for text UTR.\n"
-                    f"   <i>(Example only: <code>412345678901</code> or <code>609876543210</code> — do not copy-paste examples.)</i>\n"
                     f"4. Once approved, you won't need to pay again for this item."
                 )
                 if qr_photo_id:
@@ -1419,17 +1443,47 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔗 अपना purchase link खोलें या पहले खरीदी गई files के लिए /myfiles भेजें।"
     )
 
-async def send_requested_item_direct(context, user_id, session):
+async def _send_single_file_doc(context, user_id: int, doc: dict) -> tuple[bool, str]:
+    itype = (doc.get("item_type") or "").lower()
+    orig_cap = doc.get("caption") or None
+    file_id = doc.get("file_id")
+
+    if itype == "text":
+        txt_val = doc.get("text") or ""
+        if not txt_val:
+            return False, "Empty text item"
+        sent_msg = await context.bot.send_message(chat_id=user_id, text=txt_val)
+    elif itype == "photo":
+        if not file_id:
+            return False, "Missing photo file_id"
+        sent_msg = await context.bot.send_photo(chat_id=user_id, photo=file_id, caption=orig_cap)
+    elif itype == "video":
+        if not file_id:
+            return False, "Missing video file_id"
+        sent_msg = await context.bot.send_video(chat_id=user_id, video=file_id, caption=orig_cap)
+    else:
+        if not file_id:
+            return False, "Missing document file_id"
+        sent_msg = await context.bot.send_document(chat_id=user_id, document=file_id, caption=orig_cap)
+
+    if sent_msg:
+        asyncio.create_task(delete_message_after_delay(context, user_id, sent_msg.message_id, DELETE_TIME_SECONDS))
+    return True, ""
+
+async def send_requested_item_direct(context, user_id, session) -> tuple[bool, str]:
     item_id = session["id"]
     item_type = session["type"]
 
     exists_type, _ = await asyncio.to_thread(item_exists, item_id)
     if not exists_type:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text="⚠️ यह file या batch अब उपलब्ध नहीं है।"
-        )
-        return
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="⚠️ यह file या batch अब उपलब्ध नहीं है।"
+            )
+        except Exception:
+            pass
+        return False, "Item not found in DB"
 
     try:
         warn_msg = await context.bot.send_message(
@@ -1440,24 +1494,17 @@ async def send_requested_item_direct(context, user_id, session):
         if warn_msg:
             asyncio.create_task(delete_message_after_delay(context, user_id, warn_msg.message_id, DELETE_TIME_SECONDS))
 
+        delivered_count = 0
+        last_err = ""
+
         if item_type == "single":
             doc = await asyncio.to_thread(files_col.find_one, {"_id": item_id})
             if doc:
-                itype = doc.get("item_type")
-                orig_cap = doc.get("caption") or None
-
-                sent_msg = None
-                if itype == "text":
-                    sent_msg = await context.bot.send_message(chat_id=user_id, text=doc.get("text", ""))
-                elif itype == "photo":
-                    sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=orig_cap)
-                elif itype == "video":
-                    sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=orig_cap)
+                ok, err_r = await _send_single_file_doc(context, user_id, doc)
+                if ok:
+                    delivered_count += 1
                 else:
-                    sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=orig_cap)
-
-                if sent_msg:
-                    asyncio.create_task(delete_message_after_delay(context, user_id, sent_msg.message_id, DELETE_TIME_SECONDS))
+                    last_err = err_r
 
         elif item_type == "batch":
             batch_doc = await asyncio.to_thread(batch_col.find_one, {"_id": item_id})
@@ -1471,34 +1518,52 @@ async def send_requested_item_direct(context, user_id, session):
                     doc = docs_by_id.get(f_id)
                     if not doc:
                         continue
-                    itype = doc.get("item_type")
-                    orig_cap = doc.get("caption") or None
-
-                    if itype == "text":
-                        sent_msg = await context.bot.send_message(chat_id=user_id, text=doc.get("text", ""))
-                    elif itype == "photo":
-                        sent_msg = await context.bot.send_photo(chat_id=user_id, photo=doc["file_id"], caption=orig_cap)
-                    elif itype == "video":
-                        sent_msg = await context.bot.send_video(chat_id=user_id, video=doc["file_id"], caption=orig_cap)
+                    ok, err_r = await _send_single_file_doc(context, user_id, doc)
+                    if ok:
+                        delivered_count += 1
                     else:
-                        sent_msg = await context.bot.send_document(chat_id=user_id, document=doc["file_id"], caption=orig_cap)
-
-                    if sent_msg:
-                        asyncio.create_task(delete_message_after_delay(context, user_id, sent_msg.message_id, DELETE_TIME_SECONDS))
+                        last_err = err_r
                     await asyncio.sleep(0.08)
+
+        if delivered_count == 0:
+            err_msg = last_err or "No deliverable media found"
+            print(f"Delivery failed for user={user_id} item={item_id}: {err_msg}")
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=f"⚠️ फ़ाइल भेजने में समस्या आई ({html.escape(err_msg)})। कृपया एडमिन से संपर्क करें।",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+            return False, err_msg
 
         if await asyncio.to_thread(get_earn_enabled):
             current_earn_link = await asyncio.to_thread(get_current_earn_link)
             earn_keyboard = [[InlineKeyboardButton("🔥 Earn Extra Money / Passive Income", url=current_earn_link)]]
-            await context.bot.send_message(
-                chat_id=user_id,
-                text="💰 <b>Want to earn passive income online?</b>\n\nClick the button below to join tasks and start earning:",
-                reply_markup=InlineKeyboardMarkup(earn_keyboard),
-                parse_mode="HTML"
-            )
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text="💰 <b>Want to earn passive income online?</b>\n\nClick the button below to join tasks and start earning:",
+                    reply_markup=InlineKeyboardMarkup(earn_keyboard),
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+        return True, ""
 
     except Exception as e:
-        print(f"Delivery Error: {e}")
+        err_str = f"{type(e).__name__}: {e}"
+        print(f"Delivery Error: {err_str}")
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="⚠️ फ़ाइल डिलीवर करते समय त्रुटि आई। कृपया एडमिन को सूचित करें।"
+            )
+        except Exception:
+            pass
+        return False, err_str
 
 # ----------------- /myfiles (USER PURCHASED FILES) -----------------
 async def my_files_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1542,8 +1607,9 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
                 else:
                     await query.message.edit_text(text=text_str, reply_markup=kb, parse_mode="HTML")
                 return
-            except Exception:
-                pass
+            except Exception as edit_exc:
+                if "message is not modified" in str(edit_exc).lower():
+                    return
         await context.bot.send_message(chat_id=uid, text=text_str, reply_markup=kb, parse_mode="HTML")
 
     if data.startswith("check_fsub_"):
@@ -1658,7 +1724,7 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
             await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Instant UPI order not found.")
             return
         await finalize_upi_order_paid(context, order, {"utr": order.get("utr") or "Admin-Approved"})
-        await safe_update_query_msg(f"✅ Approved & delivered Instant UPI order <code>{html.escape(local_id)}</code>.")
+        await safe_update_query_msg(f"✅ Approved & processed Instant UPI order <code>{html.escape(local_id)}</code>.")
         return
 
     if data.startswith("adm_upi_no:"):
@@ -1837,7 +1903,7 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         await approve_order_and_deliver(context, order, mode="manual")
         latest = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if latest and latest.get("status") == "paid":
-            done_text = f"✅ Order <code>{html.escape(order_id)}</code> is already approved/processed."
+            done_text = f"✅ Order <code>{html.escape(order_id)}</code> is approved/processed."
         else:
             done_text = f"⚠️ Order <code>{html.escape(order_id)}</code> could not be approved."
         await safe_update_query_msg(done_text)
@@ -1848,11 +1914,14 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         order = await asyncio.to_thread(pending_payments_col.find_one, {"_id": order_id})
         if order:
             await asyncio.to_thread(pending_payments_col.update_one, {"_id": order_id}, {"$set": {"status": "rejected"}})
-            await context.bot.send_message(
-                chat_id=order["user_id"],
-                text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और 12-अंकों का UTR / Screenshot के साथ दोबारा try करें।",
-                parse_mode="HTML"
-            )
+            try:
+                await context.bot.send_message(
+                    chat_id=order["user_id"],
+                    text=f"❌ Payment (<code>{html.escape(order_id)}</code>) approve नहीं हो सका। सही payment और 12-अंकों का UTR / Screenshot के साथ दोबारा try करें।",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
         rej_text = f"❌ Rejected Order <code>{html.escape(order_id)}</code>."
         await safe_update_query_msg(rej_text)
         return
@@ -1862,8 +1931,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query is None:
         return
 
+    # Spinner तुरंत रोकने के लिए query.answer सबसे पहले करें
     try:
-        await asyncio.wait_for(query.answer(cache_time=0), timeout=5.0)
+        await asyncio.wait_for(query.answer(cache_time=0), timeout=3.0)
     except Exception as exc:
         print(f"Callback acknowledgement warning: {type(exc).__name__}: {exc}")
 
@@ -2108,7 +2178,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"💰 <b>Amount:</b> ₹{order['amount']}\n"
             f"📦 <b>Order ID:</b> <code>{html.escape(order_id)}</code>\n"
             f"🔢 <b>TXN ID / Proof:</b> <code>{html.escape(txn_display)}</code>\n"
-            f"⚡ <b>Quick Allow:</b> <code>/allow {uid}</code>"
+            f"⚡ <b>Quick Allow:</b> <code>/allow {txn_display}</code>"
         )
 
         try:
@@ -2194,7 +2264,8 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🎬 <b>Item:</b> {html.escape(item_title)}\n"
                 f"💰 <b>Amount:</b> <code>{fmt_money(amt_val)}</code>\n"
                 f"📦 <b>Order ID:</b> <code>{html.escape(local_id)}</code>\n"
-                f"🔢 <b>UTR / Proof:</b> <code>{html.escape(utr_display)}</code>"
+                f"🔢 <b>UTR / Proof:</b> <code>{html.escape(utr_display)}</code>\n"
+                f"⚡ <b>Quick Allow:</b> <code>/allow {html.escape(utr_display)}</code>"
             )
 
             try:
@@ -2323,6 +2394,7 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     raw_key = " ".join(context.args).strip()
     target_order = None
+    is_instant_upi_order = False
 
     if raw_key.startswith("@"):
         uname = raw_key[1:].strip().lower()
@@ -2360,11 +2432,28 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         if found:
             target_order = found[0]
+        else:
+            upi_found = await asyncio.to_thread(
+                lambda: list(
+                    upi_orders_col.find({"$or": [{"user_id": target_uid}, {"utr": raw_key}]})
+                    .sort("created_at", -1).limit(1)
+                )
+            )
+            if upi_found:
+                target_order = upi_found[0]
+                is_instant_upi_order = True
     else:
         target_order = await asyncio.to_thread(
             pending_payments_col.find_one,
             {"txn_id": {"$regex": f"^{re.escape(raw_key)}$", "$options": "i"}}
         )
+        if not target_order:
+            target_order = await asyncio.to_thread(
+                upi_orders_col.find_one,
+                {"utr": {"$regex": f"^{re.escape(raw_key)}$", "$options": "i"}}
+            )
+            if target_order:
+                is_instant_upi_order = True
 
     if not target_order:
         await update.message.reply_text(
@@ -2373,9 +2462,17 @@ async def allow_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if is_instant_upi_order:
+        await finalize_upi_order_paid(context, target_order, {"utr": target_order.get("utr") or raw_key})
+        await update.message.reply_text(
+            f"✅ Instant UPI Order <code>{html.escape(target_order['_id'])}</code> (User <code>{target_order['user_id']}</code>) approve &amp; process कर दिया गया है।",
+            parse_mode="HTML"
+        )
+        return
+
     await approve_order_and_deliver(context, target_order, mode="manual_allow")
     await update.message.reply_text(
-        f"✅ User <code>{target_order['user_id']}</code> को Order <code>{html.escape(target_order['_id'])}</code> के लिए allow कर दिया गया है और file भेज दी गई है।",
+        f"✅ User <code>{target_order['user_id']}</code> को Order <code>{html.escape(target_order['_id'])}</code> के लिए allow/process कर दिया गया है।",
         parse_mode="HTML"
     )
 
