@@ -177,6 +177,12 @@ batch_sessions = {}
 def is_admin(user_id: int) -> bool:
     return int(user_id) == int(ADMIN_ID)
 
+def is_upi_id_visible_now(now_ist: datetime | None = None) -> bool:
+    dt = now_ist or datetime.now(IST)
+    # 00:00 (12:00 AM) से 13:59 (दोपहर 2:00 PM से पहले) तक UPI ID नहीं दिखेगी
+    # 14:00 (2:00 PM) से 23:59 (रात 12:00 AM) तक UPI ID दिखेगी
+    return dt.hour >= 14
+
 def hr_line(length: int = 22) -> str:
     return "━" * length
 
@@ -319,8 +325,6 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
         if not isinstance(data, dict):
             return None, {"code": "invalid_response", "message": "Gateway returned a non-object response."}
 
-        # Some gateways wrap order data as {"status":"success","data":{...}}.
-        # The outer status is the API request status, not the payment status.
         if isinstance(data.get("data"), dict):
             outer = dict(data)
             nested = dict(data["data"])
@@ -344,7 +348,6 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
         return None, {"code": "network_error", "message": str(e)}
 
 def _gateway_payment_status(payload: dict) -> str:
-    """Read payment state without confusing an API-level 'success' with payment state."""
     if not isinstance(payload, dict):
         return ""
     candidates = [
@@ -361,9 +364,7 @@ def _gateway_payment_status(payload: dict) -> str:
             return str(value).strip().lower()
     return ""
 
-
 def _gateway_amount_matches(payload: dict, expected: float) -> bool:
-    """Only enforce amount when gateway explicitly returns an amount field."""
     if not isinstance(payload, dict):
         return True
     raw = payload.get("amount")
@@ -377,7 +378,6 @@ def _gateway_amount_matches(payload: dict, expected: float) -> bool:
         return abs(float(raw) - float(expected)) <= 0.01
     except (TypeError, ValueError):
         return False
-
 
 async def gw_create_order(amount: float, order_id: str, expires_in: int, user_id: int, item_id: str):
     payload = {
@@ -820,8 +820,22 @@ async def start_direct_item_upi_payment(
     texts = await asyncio.to_thread(get_upi_texts)
     exp_mins_display = max(2, min(60, exp_sec // 60))
     hint_txt = texts["payment_text"].replace("{expiry_minutes}", str(exp_mins_display))
-    upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>" if upi_id_str else ""
+
+    upi_allowed_now = is_upi_id_visible_now()
+    if upi_allowed_now and upi_id_str:
+        upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>"
+    elif not upi_allowed_now:
+        upi_line = "\n<b>UPI ID:</b> <i>12:00 AM – 2:00 PM (IST) के बीच UPI ID उपलब्ध नहीं है। / Not available between 12:00 AM – 2:00 PM IST.</i>"
+    else:
+        upi_line = ""
+
     link_line = f"\n<b>Pay Link:</b> <code>{html.escape(pay_url_str)}</code>" if pay_url_str.startswith("http") else ""
+    bilingual_utr_rule = (
+        "\n⚠️ <b>नियम (Hindi):</b> यदि आप <b>UPI ID</b> से पेमेंट करते हैं, तो आपको <b>12-अंकों का UTR नंबर या Transaction ID</b> भेजनी होगी। "
+        "बिना UTR/Transaction ID भेजे पेमेंट वेरीफाई नहीं होगी और फ़ाइल नहीं मिलेगी।"
+        "\n⚠️ <b>Rule (English):</b> If you pay via <b>UPI ID</b>, you must send the <b>12-digit UTR number or Transaction ID</b>. "
+        "Without sending the UTR/Transaction ID, payment cannot be verified and the file will not be delivered."
+    )
 
     caption = (
         f"💳 <b>Instant UPI Payment</b>\n"
@@ -829,7 +843,7 @@ async def start_direct_item_upi_payment(
         f"<blockquote>"
         f"<b>File / Batch:</b> {html.escape(title)}\n"
         f"<b>Exact Amount:</b> <code>{fmt_money(exact_amt)}</code>\n"
-        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}\n"
+        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}{bilingual_utr_rule}\n"
         f"<b>Expires:</b> {html.escape(str(expires_at_str))}"
         f"</blockquote>\n"
         f"<i>{html.escape(hint_txt)}</i>"
@@ -1094,7 +1108,6 @@ async def open_instant_upi_panel(update: Update, context: ContextTypes.DEFAULT_T
     uid = update.effective_user.id
     if not is_admin(uid):
         return
-    # These builders read MongoDB synchronously; keep that work off the bot event loop.
     txt, kb = await asyncio.to_thread(
         lambda: (_build_instant_upi_menu_text(), _build_instant_upi_menu_kb())
     )
@@ -1199,7 +1212,6 @@ async def check_force_sub(bot, user_id):
 
 # ----------------- CORE START & PAYMENT FLOW -----------------
 async def send_item_preview(context: ContextTypes.DEFAULT_TYPE, user_id: int, item_doc: dict):
-    """Send an optional admin-set photo/video preview before showing the purchase flow."""
     preview_id = item_doc.get("poster_file_id")
     preview_type = item_doc.get("poster_type", "photo")
     if not preview_id:
@@ -1212,7 +1224,6 @@ async def send_item_preview(context: ContextTypes.DEFAULT_TYPE, user_id: int, it
             await context.bot.send_photo(chat_id=user_id, photo=preview_id, caption=caption, parse_mode="HTML")
     except Exception as exc:
         print(f"Preview send error: {exc}")
-
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -1730,9 +1741,9 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
             await asyncio.to_thread(log_admin_change, uid, "reset_upi_text", t_key)
         texts = await asyncio.to_thread(get_upi_texts)
         txt = (
-            f"✏️ <b>Edit Instant UPI Texts</b>\\n{hr_line()}\\n"
-            f"<blockquote><b>Payment:</b> <i>{html.escape(texts['payment_text'])}</i>\\n"
-            f"<b>Success:</b> <i>{html.escape(texts['success_text'])}</i>\\n"
+            f"✏️ <b>Edit Instant UPI Texts</b>\n{hr_line()}\n"
+            f"<blockquote><b>Payment:</b> <i>{html.escape(texts['payment_text'])}</i>\n"
+            f"<b>Success:</b> <i>{html.escape(texts['success_text'])}</i>\n"
             f"<b>Expired:</b> <i>{html.escape(texts['expired_text'])}</i></blockquote>"
         )
         kb = InlineKeyboardMarkup([
@@ -1814,12 +1825,10 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
         return
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Acknowledge taps immediately, then run the action with visible error handling."""
     query = update.callback_query
     if query is None:
         return
 
-    # Telegram shows a spinner until this acknowledgement reaches its servers.
     try:
         await asyncio.wait_for(query.answer(cache_time=0), timeout=5.0)
     except Exception as exc:
@@ -1843,7 +1852,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
         except Exception as notify_exc:
             print(f"Callback error notification failed: {notify_exc}")
-
 
 # ----------------- MESSAGE HANDLER -----------------
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2335,7 +2343,6 @@ async def set_poster_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ Preview poster/video saved. It will show before the purchase prompt.")
     else:
         await update.message.reply_text("❌ File/batch ID not found.")
-
 
 async def set_price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
