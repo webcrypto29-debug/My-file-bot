@@ -467,6 +467,11 @@ def validate_utr_text(raw_text: str) -> tuple[bool, str]:
         "txn_id": cleaned,
         "status": {"$in": ["txn_submitted", "paid"]}
     })
+    if not existing:
+        existing = upi_orders_col.find_one({
+            "utr": cleaned,
+            "status": {"$in": ["pending", "paid"]}
+        })
     if existing:
         return (
             False,
@@ -1646,6 +1651,34 @@ async def _callback_handler_impl(update: Update, context: ContextTypes.DEFAULT_T
     if not is_admin(uid):
         return
 
+    if data.startswith("adm_upi_ok:"):
+        local_id = data.split(":", 1)[1].strip()
+        order = await asyncio.to_thread(lambda: upi_orders_col.find_one({"_id": local_id}))
+        if not order:
+            await context.bot.send_message(chat_id=ADMIN_ID, text="⚠️ Instant UPI order not found.")
+            return
+        await finalize_upi_order_paid(context, order, {"utr": order.get("utr") or "Admin-Approved"})
+        await safe_update_query_msg(f"✅ Approved & delivered Instant UPI order <code>{html.escape(local_id)}</code>.")
+        return
+
+    if data.startswith("adm_upi_no:"):
+        local_id = data.split(":", 1)[1].strip()
+        order = await asyncio.to_thread(lambda: upi_orders_col.find_one({"_id": local_id}))
+        if order:
+            await asyncio.to_thread(
+                lambda: upi_orders_col.update_one({"_id": local_id}, {"$set": {"status": "rejected"}})
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=int(order["user_id"]),
+                    text=f"❌ Instant UPI payment details (<code>{html.escape(local_id)}</code>) approve नहीं हो सकीं। कृपया सही 12-अंकों का UTR / पेमेंट विवरण भेजें।",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+        await safe_update_query_msg(f"❌ Rejected Instant UPI order <code>{html.escape(local_id)}</code>.")
+        return
+
     if data == "upi_cfg:home":
         admin_states.pop(uid, None)
         await open_instant_upi_panel(update, context, edit_msg=query.message)
@@ -2103,6 +2136,93 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"आपकी payment details admin को भेज दी गई हैं। Approve होते ही file मिल जाएगी।",
             parse_mode="HTML"
         )
+        return
+
+    # 3. User UTR / Screenshot submitted for an open Instant UPI order
+    if raw_text or has_photo:
+        latest_upi_orders = await asyncio.to_thread(
+            lambda: list(
+                upi_orders_col.find({"user_id": uid, "status": "pending"})
+                .sort("created_at", -1)
+                .limit(1)
+            )
+        )
+        if latest_upi_orders:
+            upi_ord = latest_upi_orders[0]
+            local_id = upi_ord["_id"]
+
+            if has_photo:
+                utr_display = (msg.caption or "").strip() or "Payment Screenshot"
+            else:
+                is_valid, err_or_utr = await asyncio.to_thread(validate_utr_text, raw_text)
+                if not is_valid:
+                    await msg.reply_text(err_or_utr, parse_mode="HTML")
+                    return
+                utr_display = err_or_utr
+
+            user_tag = format_user_tag(user)
+            uname_clean = (user.username or "").strip()
+            username_line = f"@{html.escape(uname_clean)}" if uname_clean else "Not set"
+            amt_val = upi_ord.get("exact_amount") or upi_ord.get("amount_asked") or 0
+            item_title = upi_ord.get("item_title") or upi_ord.get("item_id") or "Item"
+
+            await asyncio.to_thread(
+                lambda: upi_orders_col.update_one(
+                    {"_id": local_id},
+                    {
+                        "$set": {
+                            "utr": utr_display,
+                            "user_tag": user_tag,
+                            "utr_submitted_at": time.time(),
+                        }
+                    }
+                )
+            )
+
+            admin_upi_kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("✅ Approve & Send", callback_data=f"adm_upi_ok:{local_id}"),
+                    InlineKeyboardButton("❌ Reject", callback_data=f"adm_upi_no:{local_id}"),
+                ]
+            ])
+            admin_upi_text = (
+                f"🧾 <b>Instant UPI UTR / Proof Submitted</b>\n"
+                f"{hr_line()}\n"
+                f"👤 <b>Name:</b> {html.escape(user.full_name or 'Unknown')}\n"
+                f"🔗 <b>Username:</b> {username_line}\n"
+                f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+                f"🎬 <b>Item:</b> {html.escape(item_title)}\n"
+                f"💰 <b>Amount:</b> <code>{fmt_money(amt_val)}</code>\n"
+                f"📦 <b>Order ID:</b> <code>{html.escape(local_id)}</code>\n"
+                f"🔢 <b>UTR / Proof:</b> <code>{html.escape(utr_display)}</code>"
+            )
+
+            try:
+                if has_photo:
+                    await context.bot.send_photo(
+                        chat_id=ADMIN_ID,
+                        photo=msg.photo[-1].file_id,
+                        caption=admin_upi_text,
+                        reply_markup=admin_upi_kb,
+                        parse_mode="HTML"
+                    )
+                else:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=admin_upi_text,
+                        reply_markup=admin_upi_kb,
+                        parse_mode="HTML"
+                    )
+            except Exception as e:
+                print(f"Failed to send Instant UPI UTR to admin: {e}")
+
+            await msg.reply_text(
+                f"⏳ <b>Payment Details Sent to Admin!</b>\n\n"
+                f"UTR / Details: <code>{html.escape(utr_display)}</code>\n"
+                f"आपकी डिटेल्स एडमिन को भेज दी गई हैं। वेरिफाई/अप्रूव होते ही फ़ाइल मिल जाएगी।",
+                parse_mode="HTML"
+            )
+            return
 
 # ----------------- ADMIN COMMANDS (STRICTLY ADMIN_ID ONLY) -----------------
 async def reset_access_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
