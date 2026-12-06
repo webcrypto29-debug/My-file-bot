@@ -183,6 +183,36 @@ def is_upi_id_visible_now(now_ist: datetime | None = None) -> bool:
     # 14:00 (2:00 PM) से 23:59 (रात 12:00 AM) तक UPI ID दिखेगी
     return dt.hour >= 14
 
+def _build_upi_and_utr_notice(upi_allowed_now: bool, upi_id_str: str, exp_mins_display: int) -> tuple[str, str]:
+    if upi_allowed_now and upi_id_str:
+        upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>"
+        notice_block = (
+            f"\n\n📌 <b>महत्वपूर्ण नोट (Hindi):</b>"
+            f"\n• {exp_mins_display} मिनट के अंदर ठीक राशि (पैसे सहित) पे करें।"
+            f"\n• यदि आप <b>UPI ID</b> से पेमेंट करते हैं, तो पेमेंट के बाद <b>12-अंकों का UTR / Transaction ID</b> या स्क्रीनशॉट ज़रूर भेजें। बिना UTR/TXN ID के मैन्युअल वेरिफिकेशन नहीं हो पाएगा।"
+            f"\n• तेज़ और <b>ऑटो-वेरिफाइड</b> पेमेंट के लिए <b>QR स्कैनर</b> का उपयोग करें।"
+            f"\n• ध्यान दें: <b>रात 12:00 AM से दोपहर 2:00 PM (IST)</b> के बीच UPI ID बंद रहती है, उस समय केवल QR स्कैन करें।"
+            f"\n\n📌 <b>Important Note (English):</b>"
+            f"\n• Pay the exact amount (including paise) within {exp_mins_display} minutes."
+            f"\n• If you pay via <b>UPI ID</b>, you must send the <b>12-digit UTR / Transaction ID</b> or screenshot after paying. Without UTR/TXN ID, payment cannot be verified."
+            f"\n• For <b>auto-verified</b> instant checkout, scan the <b>QR code</b>."
+            f"\n• Note: UPI ID stays closed between <b>12:00 AM – 2:00 PM IST</b>; use QR during that window."
+        )
+        return upi_line, notice_block
+
+    upi_line = ""
+    notice_block = (
+        f"\n\n📌 <b>महत्वपूर्ण नोट (Hindi — 12:00 AM से 2:00 PM IST):</b>"
+        f"\n• इस समय (<b>12:00 AM – 2:00 PM IST</b>) <b>UPI ID बंद है</b>, इसलिए UPI ID से पेमेंट न करें।"
+        f"\n• कृपया <b>QR स्कैनर</b> से ठीक राशि ({exp_mins_display} मिनट के अंदर) पे करें—पेमेंट अपने आप वेरीफाई हो जाएगी।"
+        f"\n• (यदि कभी 2:00 PM के बाद UPI ID से पेमेंट करें, तो पेमेंट के बाद <b>12-अंकों का UTR / Transaction ID</b> ज़रूर भेजें।)"
+        f"\n\n📌 <b>Important Note (English — 12:00 AM – 2:00 PM IST):</b>"
+        f"\n• UPI ID is <b>closed between 12:00 AM – 2:00 PM IST</b>; please do not pay via UPI ID during this time."
+        f"\n• Scan the <b>QR code</b> and pay the exact amount within {exp_mins_display} minutes for <b>automatic verification</b>."
+        f"\n• (Whenever paying via UPI ID after 2:00 PM IST, always send the <b>12-digit UTR / Transaction ID</b> afterward.)"
+    )
+    return upi_line, notice_block
+
 def hr_line(length: int = 22) -> str:
     return "━" * length
 
@@ -838,20 +868,7 @@ async def start_direct_item_upi_payment(
     exp_mins_display = max(2, min(60, exp_sec // 60))
     hint_txt = texts["payment_text"].replace("{expiry_minutes}", str(exp_mins_display))
 
-    if upi_allowed_now and upi_id_str:
-        upi_line = f"\n<b>UPI ID:</b> <code>{html.escape(upi_id_str)}</code>"
-        utr_rule = (
-            "\n⚠️ <b>नियम (Hindi):</b> यदि आप <b>UPI ID</b> से पेमेंट करते हैं, तो आपको <b>12-अंकों का UTR नंबर</b> भेजना होगा। "
-            "QR से ऑटो-पेमेंट होने पर यह अपने आप वेरीफाई हो जाएगा।"
-            "\n⚠️ <b>Rule (English):</b> If paying via <b>UPI ID</b>, send the <b>12-digit UTR number</b>. "
-            "QR payments verify automatically."
-        )
-    else:
-        upi_line = ""
-        utr_rule = (
-            "\n✅ <b>Auto QR Mode (12:00 AM – 2:00 PM IST):</b> UPI ID इस समय बंद है। कृपया <b>QR कोड स्कैन करके</b> ठीक राशि पे करें—पेमेंट अपने आप वेरीफाई हो जाएगी।"
-        )
-
+    upi_line, notice_block = _build_upi_and_utr_notice(upi_allowed_now, upi_id_str, exp_mins_display)
     link_line = f"\n<b>Pay Link:</b> <code>{html.escape(pay_url_str)}</code>" if pay_url_str.startswith("http") else ""
 
     caption = (
@@ -860,9 +877,10 @@ async def start_direct_item_upi_payment(
         f"<blockquote>"
         f"<b>File / Batch:</b> {html.escape(title)}\n"
         f"<b>Exact Amount:</b> <code>{fmt_money(exact_amt)}</code>\n"
-        f"<b>Rule:</b> Pay exact amount within {exp_mins_display} min, including paise{upi_line}{link_line}{utr_rule}\n"
         f"<b>Expires:</b> {html.escape(str(expires_at_str))}"
-        f"</blockquote>\n"
+        f"{upi_line}{link_line}"
+        f"</blockquote>"
+        f"{notice_block}\n\n"
         f"<i>{html.escape(hint_txt)}</i>"
     )
     kb_rows = [
@@ -1931,7 +1949,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query is None:
         return
 
-    # Spinner तुरंत रोकने के लिए query.answer सबसे पहले करें
     try:
         await asyncio.wait_for(query.answer(cache_time=0), timeout=3.0)
     except Exception as exc:
