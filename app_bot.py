@@ -128,10 +128,13 @@ except Exception:
     pass
 
 # ----------------- CONFIGURATION -----------------
-TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
+TOKEN = (os.environ.get("BOT_TOKEN") or "8737537284:AAGtP8lwqR3LRwAy4ZWg5iyQG8SdNcFW6fg").strip()
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "").strip().lstrip("@")
-MONGO_URI = (os.environ.get("MONGO_URI") or "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID") or "0")
+MONGO_URI = (
+    os.environ.get("MONGO_URI")
+    or "mongodb+srv://vinitshyoran87_db_user:1IfddacbYbcEUPee@cluster0.nu5n6fl.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+).strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or "5911965767")
 
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
@@ -1346,7 +1349,7 @@ async def post_init(application):
     except Exception as exc:
         print(f"set_my_commands warning: {exc}")
 
-    application.bot_data["maintenance_task"] = application.create_task(
+    application.bot_data["maintenance_task"] = asyncio.create_task(
         maintenance_loop(application), name="auto-verify-poll-loop"
     )
 
@@ -1369,6 +1372,10 @@ def build_application():
         ApplicationBuilder()
         .token(TOKEN)
         .concurrent_updates(8)
+        .read_timeout(15)
+        .write_timeout(15)
+        .connect_timeout(10)
+        .pool_timeout(10)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
