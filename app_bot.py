@@ -128,7 +128,7 @@ except Exception:
     pass
 
 # ----------------- CONFIGURATION -----------------
-TOKEN = (os.environ.get("BOT_TOKEN") or "8737537284:AAGtP8lwqR3LRwAy4ZWg5iyQG8SdNcFW6fg").strip()
+TOKEN = (os.environ.get("BOT_TOKEN") or "9021526769:AAElB4LT_XOo7ZeIW5VfyE_Mzg6dPuHBBG0").strip()
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "").strip().lstrip("@")
 MONGO_URI = (
     os.environ.get("MONGO_URI")
