@@ -140,7 +140,7 @@ UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
 UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://gateway.anujbots.in").strip().rstrip("/")
-PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "FAM_f9a515fd8607f12041ae6482d57b3f1604893ffd427eaa63").strip()
+PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "PAY_2c1437012fef176a73ba4d334c8560bd0d44311b5db8967c").strip()
 UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
