@@ -1,5 +1,6 @@
 python-telegram-bot
 pymongo
-certifi
 dnspython
+certifi
+qrcode[pil]
 requests
