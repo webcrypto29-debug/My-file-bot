@@ -2,6 +2,7 @@ import os
 import io
 import hmac
 import hashlib
+import base64
 import time
 import html
 import asyncio
@@ -13,7 +14,7 @@ import pymongo
 import dns.resolver
 import qrcode
 import requests
-from datetime import datetime, timezone, timedelta
+from datetime import timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
@@ -127,19 +128,16 @@ except Exception:
     pass
 
 # ----------------- CONFIGURATION -----------------
-TOKEN = (os.environ.get("BOT_TOKEN") or "9204754797:AAElb-r23G33eX4RTr5WJL5uWGhD2LaeDFM").strip()
+TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "").strip().lstrip("@")
-MONGO_URI = (
-    os.environ.get("MONGO_URI")
-    or "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true"
-).strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID") or "2065836523")
+MONGO_URI = (os.environ.get("MONGO_URI") or "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or "0")
 
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
-UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://sukiuspanelshop.vipsite.in/v1").strip()
-PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
+UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://gateway.anujbots.in").strip().rstrip("/")
+PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "FAM_f9a515fd8607f12041ae6482d57b3f1604893ffd427eaa63").strip()
 UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -163,7 +161,6 @@ mongo_client = pymongo.MongoClient(
     MONGO_URI,
     tls=True,
     tlsCAFile=certifi.where(),
-    tlsAllowInvalidCertificates=True,
     serverSelectionTimeoutMS=5000,
 )
 db = mongo_client["FileBotDB"]
@@ -182,6 +179,19 @@ pre_delivery_sessions = {}
 
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and int(user_id) == int(ADMIN_ID)
+
+
+async def get_bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
+    if BOT_USERNAME:
+        return BOT_USERNAME
+    cached = context.application.bot_data.get("bot_username")
+    if cached:
+        return cached
+    me = await context.bot.get_me()
+    uname = (me.username or "").lstrip("@")
+    if uname:
+        context.application.bot_data["bot_username"] = uname
+    return uname
 
 
 def fmt_money(val) -> str:
@@ -308,13 +318,9 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, user_tag: str 
         )
 
 
-def build_upi_qr_image(amount: float, note: str, order_ref: str = "") -> io.BytesIO:
-    amt_str = f"{float(amount):.2f}"
-    safe_payee = PAYEE_NAME.replace("&", " ")
-    safe_note = clean_label(f"{note} {order_ref}".strip(), "File Payment", 35).replace("&", " ")
-    upi_link = f"upi://pay?pa={UPI_ID}&pn={safe_payee}&am={amt_str}&cu=INR&tn={safe_note}"
+def _qr_png_from_text(payload_str: str) -> io.BytesIO:
     qr = qrcode.QRCode(version=1, box_size=8, border=3)
-    qr.add_data(upi_link)
+    qr.add_data(payload_str)
     qr.make(fit=True)
     img = qr.make_image(fill_color="black", back_color="white")
     buf = io.BytesIO()
@@ -322,6 +328,48 @@ def build_upi_qr_image(amount: float, note: str, order_ref: str = "") -> io.Byte
     buf.name = "upi_qr.png"
     buf.seek(0)
     return buf
+
+
+def build_upi_qr_image(amount: float, note: str, order_ref: str = "", upi_intent: str = "") -> io.BytesIO:
+    if upi_intent and upi_intent.strip().lower().startswith("upi://"):
+        return _qr_png_from_text(upi_intent.strip())
+    amt_str = f"{float(amount):.2f}"
+    safe_payee = PAYEE_NAME.replace("&", " ")
+    safe_note = clean_label(f"{note} {order_ref}".strip(), "File Payment", 35).replace("&", " ")
+    upi_link = f"upi://pay?pa={UPI_ID}&pn={safe_payee}&am={amt_str}&cu=INR&tn={safe_note}"
+    return _qr_png_from_text(upi_link)
+
+
+def _extract_qr_or_intent_from_gateway(gw_data: dict | None) -> tuple[io.BytesIO | str | None, str]:
+    if not isinstance(gw_data, dict):
+        return None, ""
+    intent = ""
+    for key in ("upi_intent", "upi_link", "intent", "upi_uri", "upi_string", "qr_string"):
+        val = gw_data.get(key)
+        if isinstance(val, str) and val.strip():
+            intent = val.strip()
+            break
+
+    for b64_key in ("qr_base64", "qr_image_base64", "base64_qr", "qr"):
+        val = gw_data.get(b64_key)
+        if isinstance(val, str) and len(val.strip()) > 60:
+            raw_b64 = val.split(",", 1)[1] if "," in val and val.strip().startswith("data:") else val.strip()
+            try:
+                img_bytes = base64.b64decode(raw_b64, validate=False)
+                if len(img_bytes) > 100:
+                    buf = io.BytesIO(img_bytes)
+                    buf.name = "upi_qr.png"
+                    buf.seek(0)
+                    return buf, intent
+            except Exception:
+                pass
+
+    for url_key in ("qr_url", "qr_image", "qr_image_url", "payment_url", "checkout_url", "pay_url"):
+        val = gw_data.get(url_key)
+        if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+            return val.strip(), intent
+
+    return None, intent
 
 
 # ----------------- AUTO-VERIFY GATEWAY & WEBHOOK -----------------
@@ -345,7 +393,7 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
             url=url,
             headers=_api_headers(),
             json=json_payload,
-            timeout=(3, 5),
+            timeout=(3, 6),
         )
         data = resp.json() if resp.content else {}
         if not isinstance(data, dict):
@@ -367,11 +415,16 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
 def _gateway_payment_status(payload: dict) -> str:
     if not isinstance(payload, dict):
         return ""
+    for bool_key in ("is_paid", "paid"):
+        if payload.get(bool_key) is True:
+            return "paid"
     candidates = [payload.get("payment_status"), payload.get("order_status"), payload.get("status")]
     for parent_key in ("payment", "order", "transaction"):
         parent = payload.get(parent_key)
         if isinstance(parent, dict):
-            candidates.extend([parent.get("payment_status"), parent.get("status")])
+            if parent.get("is_paid") is True or parent.get("paid") is True:
+                return "paid"
+            candidates.extend([parent.get("payment_status"), parent.get("order_status"), parent.get("status")])
     for val in candidates:
         if val is not None and str(val).strip():
             return str(val).strip().lower()
@@ -400,6 +453,8 @@ def verify_webhook_signature(raw_body: bytes, timestamp_header: str | None, sign
         ts_num = float(timestamp_header.strip())
     except ValueError:
         return False, "Invalid timestamp"
+    if ts_num > 1e12:
+        ts_num /= 1000.0
     if abs(time.time() - ts_num) > 300:
         return False, "Timestamp expired"
     signed_payload = f"{timestamp_header.strip()}.".encode("utf-8") + raw_body
@@ -516,6 +571,7 @@ async def send_upi_payment_box(
     uid = user.id
     req_id = f"REQ-{uuid.uuid4().hex[:8].upper()}"
     gw_id = req_id
+    gw_data = None
 
     if UPI_GATEWAY_URL and PAY_API_KEY:
         gw_data, _ = await gw_create_order(float(price_val), req_id, uid, item_id)
@@ -537,6 +593,14 @@ async def send_upi_payment_box(
     }
     await asyncio.to_thread(payment_requests_col.insert_one, doc)
 
+    qr_source, upi_intent = _extract_qr_or_intent_from_gateway(gw_data)
+    pay_link = ""
+    if isinstance(gw_data, dict):
+        for ukey in ("payment_url", "checkout_url", "pay_url", "url"):
+            if isinstance(gw_data.get(ukey), str) and gw_data[ukey].startswith(("http://", "https://")):
+                pay_link = gw_data[ukey]
+                break
+
     if item_type == "preplan":
         caption = (
             f"🎟️ <b>Pre-Plan Booking</b>\n"
@@ -552,6 +616,8 @@ async def send_upi_payment_box(
             f"Amount: <code>{fmt_money(price_val)}</code>\n"
             f"UPI ID: <code>{html.escape(UPI_ID)}</code>"
         )
+    if pay_link:
+        caption += f"\nPay Link: {html.escape(pay_link)}"
 
     kb = InlineKeyboardMarkup([
         [
@@ -560,22 +626,39 @@ async def send_upi_payment_box(
         ]
     ])
 
-    qr_buf = await asyncio.to_thread(build_upi_qr_image, float(price_val), title, req_id)
+    photo_to_send = qr_source
+    if not isinstance(photo_to_send, (io.BytesIO, str)):
+        photo_to_send = await asyncio.to_thread(
+            build_upi_qr_image, float(price_val), title, req_id, upi_intent
+        )
+
     try:
         await context.bot.send_photo(
             chat_id=uid,
-            photo=qr_buf,
+            photo=photo_to_send,
             caption=caption,
             reply_markup=kb,
             parse_mode="HTML",
         )
     except Exception:
-        await context.bot.send_message(
-            chat_id=uid,
-            text=caption,
-            reply_markup=kb,
-            parse_mode="HTML",
+        fallback_buf = await asyncio.to_thread(
+            build_upi_qr_image, float(price_val), title, req_id, upi_intent
         )
+        try:
+            await context.bot.send_photo(
+                chat_id=uid,
+                photo=fallback_buf,
+                caption=caption,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=caption,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
 
 
 # ----------------- FILE DELIVERY -----------------
@@ -586,7 +669,7 @@ async def _send_single_file_doc(context, user_id: int, doc: dict) -> bool:
 
     if itype == "text":
         txt_val = doc.get("text") or ""
-        if not txt_val:
+        if not txt_val.strip():
             return False
         await context.bot.send_message(chat_id=user_id, text=txt_val)
     elif itype == "photo":
@@ -714,7 +797,7 @@ async def genlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not is_admin(update.effective_user.id):
         return
     msg = update.message.reply_to_message
-    bot_user = BOT_USERNAME or (await context.bot.get_me()).username
+    bot_user = await get_bot_username(context)
 
     if msg:
         unique_id = str(uuid.uuid4())[:8]
@@ -763,7 +846,7 @@ async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not is_admin(update.effective_user.id):
         return
     uid = update.effective_user.id
-    bot_user = BOT_USERNAME or (await context.bot.get_me()).username
+    bot_user = await get_bot_username(context)
 
     if uid in batch_sessions:
         items = batch_sessions.pop(uid)
@@ -857,15 +940,18 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(grant_paid_access, target_uid, item_id, itype, tag, float(price_val or 0.0))
 
     if itype == "preplan":
-        await context.bot.send_message(
-            chat_id=target_uid,
-            text=(
-                f"✅ Aapka Pre-Plan (<code>{html.escape(item_id)}</code>) unlock/save ho gaya hai! "
-                f"Jaise hi files aayengi, aapko automatically mil jayengi."
-            ),
-            parse_mode="HTML",
-        )
-        await send_requested_item_direct(context, target_uid, item_id, itype)
+        pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id}) or {}
+        if not pdoc.get("delivery_files"):
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"✅ Aapka Pre-Plan (<code>{html.escape(item_id)}</code>) unlock/save ho gaya hai! "
+                    f"Jaise hi files aayengi, aapko automatically mil jayengi."
+                ),
+                parse_mode="HTML",
+            )
+        else:
+            await send_requested_item_direct(context, target_uid, item_id, itype)
     else:
         await send_requested_item_direct(context, target_uid, item_id, itype)
 
@@ -897,7 +983,7 @@ async def newpreplan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pre_id = f"PRE-{uuid.uuid4().hex[:6].upper()}"
     raw_title = " ".join(args[1:]).strip() if len(args) > 1 else f"Pre-Plan {pre_id}"
     title = clean_label(raw_title, f"Pre-Plan {pre_id}", 50)
-    bot_user = BOT_USERNAME or (await context.bot.get_me()).username
+    bot_user = await get_bot_username(context)
 
     await asyncio.to_thread(
         preplans_col.insert_one,
@@ -1165,7 +1251,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             },
         )
         admin_states.pop(uid, None)
-        bot_user = BOT_USERNAME or (await context.bot.get_me()).username
+        bot_user = await get_bot_username(context)
         await msg.reply_text(
             f"✅ <b>Link Created:</b> {html.escape(title)}\n"
             f"<b>ID:</b> <code>{unique_id}</code>\n"
@@ -1238,6 +1324,12 @@ async def post_init(application):
     global BOT_APP, BOT_LOOP
     BOT_APP = application
     BOT_LOOP = asyncio.get_running_loop()
+    try:
+        me = await application.bot.get_me()
+        if me.username:
+            application.bot_data["bot_username"] = me.username.lstrip("@")
+    except Exception:
+        pass
     try:
         await application.bot.set_my_commands([
             BotCommand("start", "Start bot or open link"),
