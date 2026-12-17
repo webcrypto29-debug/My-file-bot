@@ -128,7 +128,7 @@ except Exception:
     pass
 
 # ----------------- CONFIGURATION -----------------
-TOKEN = (os.environ.get("BOT_TOKEN") or "9021526769:AAElB4LT_XOo7ZeIW5VfyE_Mzg6dPuHBBG0").strip()
+TOKEN = (os.environ.get("BOT_TOKEN") or "8734853850:AAGW8qtViLNlrWFsGvCzNfjaRPXa2Byo2R4").strip()
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "").strip().lstrip("@")
 MONGO_URI = (
     os.environ.get("MONGO_URI")
@@ -1327,6 +1327,10 @@ async def post_init(application):
     global BOT_APP, BOT_LOOP
     BOT_APP = application
     BOT_LOOP = asyncio.get_running_loop()
+    try:
+        await application.bot.delete_webhook(drop_pending_updates=False)
+    except Exception:
+        pass
     try:
         me = await application.bot.get_me()
         if me.username:
